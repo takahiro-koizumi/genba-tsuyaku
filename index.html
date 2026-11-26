@@ -1,0 +1,2220 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-xaL+qRONE08fUPNvlJu1jqIG/cN15XhdayP9I9cYRSI=' 'sha256-OcU6CDm+zcbkbcLGAppn3jaOPWjgvPyliOjdkN6qHlI='; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src https://api.anthropic.com; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>現場通訳</title>
+<meta name="description" content="建設現場の通訳アプリ。日本語とベトナム語・インドネシア語などを、声で訳して読み上げます。">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#F2BE10">
+<meta name="format-detection" content="telephone=no">
+<meta property="og:title" content="現場通訳">
+<meta property="og:description" content="建設現場の通訳アプリ（日本語⇄ベトナム語・インドネシア語など）">
+<meta property="og:type" content="website">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="preconnect" href="https://api.anthropic.com" crossorigin>
+<style>:root{padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}body{margin:0}img{max-width:100%}[hidden]{display:none!important}</style>
+<script>
+/* 現場通訳 web版（GitHub Pages 用）の土台。
+ * claude.ai の Artifact が本体に渡している機能を、ふつうのブラウザで代わりに用意する。
+ *   sample    … 翻訳。Claude API を公式 TypeScript SDK で呼ぶ。APIキーは使う人がこの端末で入れる。
+ *   dictation … 音声入力。ブラウザの音声認識（iPhone は Safari、Android・パソコンは Chrome）。
+ *   tts       … 用意しない（本体が端末の声で読み上げる）。
+ * 本体（genba_tsuyaku.html）より先に読み込む。build.py がページに埋め込む。
+ */
+(() => {
+'use strict';
+
+/* ---------- settings kept on this device ---------- */
+// the SDK is served from this site (vendor/), not from a CDN: no outside code runs next to the key
+const SDK_URL = new URL('vendor/anthropic-sdk-1.7.0.mjs', document.baseURI).href;
+const PROMPT_MARK = '\n=== Task ===\n';        // build.py puts the fixed instructions before this line
+const NS = 'genba-tsuyaku/web:';
+const YEN_PER_USD = 150;                         // for the rough monthly figure only
+// USD per million tokens (Anthropic API list prices; cache write = 5-minute cache)
+const MODELS = {
+  opus: { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', fallbacks: true, usd: { in: 4, out: 20, cacheRead: 0.2, cacheWrite: 5 } },
+  haiku: { id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', fallbacks: false, usd: { in: 0.1, out: 0.5, cacheRead: 0.01, cacheWrite: 0.125 } },
+};
+const OTHER_USD = { in: 5, out: 25, cacheRead: 0.5, cacheWrite: 6.25 };   // an earlier Opus a fallback may run on (estimate)
+
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(NS + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(NS + k, JSON.stringify(v)); return true; } catch (e) { return false; } },
+  del(k) { try { localStorage.removeItem(NS + k); } catch (e) { /* storage blocked */ } },
+};
+const monthKey = (d = new Date()) => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+
+const ua = navigator.userAgent || '';
+const isIOS = /iP(hone|ad|od)/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+// Safari and every iPhone/iPad browser use Apple's speech recognition
+const appleSpeech = isIOS || (/Safari\//.test(ua) && !/Chrome|Chromium|CriOS|Edg|OPR|FxiOS/.test(ua));
+const inApp = /\bLine\/|FBAN|FBAV|Instagram|MicroMessenger/i.test(ua);
+
+/* ---------- Claude API (official SDK, the viewer's own key) ---------- */
+let sdk = null, sdkP = null, client = null, clientKey = '';
+function loadSdk() {
+  if (sdk) return Promise.resolve(sdk);
+  if (!sdkP) sdkP = import(SDK_URL).then(m => (sdk = m), e => { sdkP = null; throw e; });
+  return sdkP;
+}
+const fail = (code, message) => ({ code, message, own: true });   // our own errors, before any API call
+async function getClient() {
+  const key = W.key();
+  if (!key) throw fail('no_key', 'no API key on this device');
+  let m;
+  try { m = await loadSdk(); } catch (e) {
+    // an old browser cannot even read the SDK (iOS before 16.4); anything else is the connection
+    throw fail(e && e.name === 'SyntaxError' ? 'old_browser' : 'network', 'could not load the Claude SDK');
+  }
+  if (!client || clientKey !== key) {
+    const Anthropic = m.Anthropic || m.default;
+    // The key belongs to the person using this page and stays on their device, so the browser may call the API directly.
+    client = new Anthropic({ apiKey: key, dangerouslyAllowBrowser: true, maxRetries: 2, timeout: 30000 });
+    clientKey = key;
+  }
+  return client;
+}
+// SDK error -> the short codes the page already knows (most specific class first)
+function errCode(e) {
+  const m = sdk;
+  if (e && e.own) return e.code;
+  if (!m) return 'upstream_error';
+  const is = C => typeof C === 'function' && e instanceof C;
+  if (is(m.APIUserAbortError)) return 'cancelled';
+  if (is(m.APIConnectionError)) return 'network';              // also covers APIConnectionTimeoutError
+  if (is(m.AuthenticationError)) return 'bad_key';
+  if (is(m.PermissionDeniedError)) return 'forbidden';
+  if (is(m.NotFoundError)) return 'model_unavailable';
+  if (is(m.RateLimitError)) return 'rate_limited';
+  if (is(m.ContentTooLargeError)) return 'prompt_too_large';
+  if (is(m.OverloadedError)) return 'overloaded';
+  if (is(m.APIError)) {
+    const type = e.type || (e.error && e.error.error && e.error.error.type) || (e.error && e.error.type) || '';
+    if (e.status === 402 || type === 'billing_error') return 'no_credit';
+    if (type === 'overloaded_error') return 'overloaded';
+    if (type === 'rate_limit_error') return 'rate_limited';
+    if (is(m.BadRequestError)) {
+      // the API's own words for an empty balance and for the monthly limit set in the Console
+      const msg = String(e.message || '');
+      if (/credit balance/i.test(msg)) return 'no_credit';
+      if (/usage limits?/i.test(msg)) return 'spend_limit';
+      return 'invalid_request';
+    }
+    return 'upstream_error';
+  }
+  return 'upstream_error';
+}
+function priceOf(model, isFallback, choice) {
+  for (const k of Object.keys(MODELS)) if (MODELS[k].id === model) return MODELS[k].usd;
+  return isFallback ? OTHER_USD : MODELS[choice].usd;
+}
+const costOf = (u, p) => ((u.input_tokens || 0) * p.in + (u.output_tokens || 0) * p.out
+  + (u.cache_creation_input_tokens || 0) * p.cacheWrite + (u.cache_read_input_tokens || 0) * p.cacheRead) / 1e6;
+function record(choice, usage) {
+  if (!usage) return;
+  // with a fallback, usage.iterations has every attempt; the top-level figures cover only the last one
+  const its = Array.isArray(usage.iterations) && usage.iterations.length ? usage.iterations : null;
+  const usd = its ? its.reduce((s, it) => s + costOf(it || {}, priceOf(it && it.model, !!it && it.type === 'fallback_message', choice)), 0)
+    : costOf(usage, MODELS[choice].usd);
+  let u = store.get('usage', null);
+  if (!u || u.month !== monthKey()) u = { month: monthKey(), calls: 0, usd: 0 };
+  u.calls = (u.calls | 0) + 1;
+  u.usd = (+u.usd || 0) + usd;
+  store.set('usage', u);
+}
+// After a refusal mid-answer, the fallback model continues the partial answer. If it starts over instead
+// (its text opens with the same "[xx]" line again), only the new answer counts.
+const TAG = /^\*{0,2}\[\s*([a-z]{2,3}(?:-[a-z0-9]{2,8})?|check)\s*\]/i;
+function joinAnswer(pre, post) {
+  const a = (pre.trimStart().match(TAG) || [])[1], b = (post.trimStart().match(TAG) || [])[1];
+  return a && b && a.toLowerCase() === b.toLowerCase() ? post : pre + post;
+}
+// Same shape as the page's `sample` capability: (prompt, {modelTier, onText}) -> {text, truncated}; rejects {code, message, text?}.
+async function sample(input, opts) {
+  opts = opts || {};
+  const cl = await getClient();
+  const main = W.modelChoice();
+  const careful = !!opts.modelTier && opts.modelTier !== 'quick';   // 「訳し直す」
+  const choice = careful ? 'opus' : main;
+  const M = MODELS[choice];
+  const text = typeof input === 'string' ? input
+    : Array.isArray(input) ? input.filter(x => x && x.role === 'user').map(x => String(x.content || '')).join('\n\n') : String(input || '');
+  let system = '', user = text;
+  const at = text.indexOf(PROMPT_MARK);
+  if (at > 0) { system = text.slice(0, at).trim(); user = text.slice(at + PROMPT_MARK.length).trim(); }
+  const params = {
+    model: M.id,
+    max_tokens: 8000,
+    messages: [{ role: 'user', content: user }],
+    output_config: { effort: careful && main === 'opus' ? 'medium' : 'low' },
+  };
+  if (system) params.system = [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }];
+  if (choice === 'haiku') params.thinking = { type: 'disabled' };    // a short translation needs no thinking; answers sooner
+  const reqOpts = opts.signal ? { signal: opts.signal } : undefined;
+  // Opus: if a safety check declines, the API itself continues on a fallback model in the same call.
+  const stream = M.fallbacks
+    ? cl.beta.messages.stream(Object.assign({}, params, { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' }), reqOpts)
+    : cl.messages.stream(params, reqOpts);
+  let acc = '', cut = -1;     // cut: where the last fallback boundary fell in the streamed text
+  const now = () => (cut < 0 ? acc : joinAnswer(acc.slice(0, cut), acc.slice(cut)));
+  const tell = () => { if (opts.onText) { try { opts.onText({ text: now() }); } catch (e) { setTimeout(() => { throw e; }); } } };
+  let msg;
+  try {
+    for await (const ev of stream) {
+      if (ev.type === 'content_block_start' && ev.content_block && ev.content_block.type === 'fallback') cut = acc.length;
+      else if (ev.type === 'content_block_delta' && ev.delta && ev.delta.type === 'text_delta') { acc += ev.delta.text; tell(); }
+    }
+    msg = await stream.finalMessage();
+  } catch (e) {
+    throw { code: errCode(e), message: String((e && e.message) || 'error'), text: now() || undefined };
+  }
+  record(choice, msg.usage);
+  if (msg.stop_reason === 'refusal') throw { code: 'refused', message: 'declined' };
+  const blocks = Array.isArray(msg.content) ? msg.content : [];
+  const fb = blocks.map(b => b.type).lastIndexOf('fallback');
+  const textOf = bs => bs.filter(b => b.type === 'text').map(b => b.text).join('');
+  const out = fb < 0 ? textOf(blocks) : joinAnswer(textOf(blocks.slice(0, fb)), textOf(blocks.slice(fb + 1)));
+  return { text: out || now(), truncated: msg.stop_reason === 'max_tokens', modelApplied: msg.model };
+}
+sample.limits = async () => ({ maxPromptBytes: 200000, images: false });
+
+/* ---------- speech recognition -> the page's `dictation` shape ---------- */
+const BCP = { ja: 'ja-JP', vi: 'vi-VN', id: 'id-ID', si: 'si-LK', ta: 'ta-LK', en: 'en-US', zh: 'zh-CN', tl: 'fil-PH', fil: 'fil-PH', my: 'my-MM', ne: 'ne-NP', km: 'km-KH', th: 'th-TH', mn: 'mn-MN', bn: 'bn-BD', uz: 'uz-UZ', ko: 'ko-KR', 'pt-BR': 'pt-BR', pt: 'pt-BR', es: 'es-ES' };
+// of this app's languages, Apple's recognizer takes these; the others are typed on an iPhone
+const APPLE = ['ja', 'vi', 'id', 'en', 'zh', 'th', 'ko', 'pt-BR', 'pt', 'es'];
+const NOSPACE = /^(ja|zh|th|my|km|lo)/;
+const STABLE_MS = 1200;            // a pause this long settles the words heard so far (iPhone gives no final result until the end)
+const MAX_MS = 60 * 60 * 1000;
+
+function makeDictation() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (typeof SR !== 'function') return null;
+  const hs = { p: new Set(), f: new Set(), s: new Set() };
+  const emit = (set, v) => { for (const fn of [...set]) { try { fn(v); } catch (e) { setTimeout(() => { throw e; }); } } };
+  let state = 'idle';
+  let cur = null;
+  const setState = (st, reason) => { state = st; emit(hs.s, reason ? { state: st, reason } : { state: st }); };
+  const norm = s => String(s).toLowerCase().replace(/[\s、。，．,.!?！？「」]/g, '');
+  const join = (a, b, lang) => (!a ? b : !b ? a : (NOSPACE.test(lang) || /\s$/.test(a) || /^\s/.test(b)) ? a + b : a + ' ' + b);
+  // What `t` adds after `base` (an earlier version of the same result). The recognizer may rewrite words it
+  // already gave: continue after the last words both versions share, else after their common beginning
+  // (a word said twice is better than a word lost).
+  function rest(t, base) {
+    if (!base) return t;
+    if (t.startsWith(base)) return t.slice(base.length);
+    for (let n = Math.min(8, base.length); n >= 4; n--) {
+      const tail = base.slice(-n);
+      const at = t.indexOf(tail, Math.max(0, base.length - n - 12));
+      if (at >= 0 && at <= base.length + 12) return t.slice(at + n);
+    }
+    let k = 0;
+    while (k < t.length && k < base.length && t[k] === base[k]) k++;
+    return t.slice(k);
+  }
+  function out(sess, text) {
+    text = String(text).replace(/^[\s.,、。，．!?！？・…]+/, '');   // punctuation left over from the phrase before
+    if (!/[\p{L}\p{N}]/u.test(text)) return;
+    if (sess.said && !NOSPACE.test(sess.lang)) text = ' ' + text;
+    sess.said = true;
+    emit(hs.f, { text });
+  }
+  function hold(sess, p) {
+    if (p === sess.pending) return;
+    sess.pending = p;
+    emit(hs.p, { text: p.trim() });
+    clearTimeout(sess.stableT);
+    if (p.trim()) sess.stableT = setTimeout(() => { if (cur === sess) settle(sess); }, STABLE_MS);
+  }
+  // hand over what is still only a guess as settled words
+  function settle(sess) {
+    clearTimeout(sess.stableT);
+    let text = '';
+    for (const x of sess.live) { text = join(text, rest(x.t, x.base), sess.lang); sess.got[x.i] = x.t; }
+    sess.live = [];
+    if (sess.pending) { sess.pending = ''; emit(hs.p, { text: '' }); }
+    if (text.trim()) out(sess, text);
+  }
+  function heard(sess, rec, ev) {
+    if (cur !== sess || sess.rec !== rec) return;
+    const res = ev.results || [];
+    const live = [];
+    let pending = '';
+    for (let i = 0; i < res.length; i++) {
+      const r = res[i];
+      const t = r && r[0] ? String(r[0].transcript || '') : '';
+      let base = sess.got[i];
+      if (base === undefined) {
+        // some phones start a new result with the words of the one before: those were given already
+        const prev = i > 0 && res[i - 1] && res[i - 1][0] ? String(res[i - 1][0].transcript || '') : '';
+        base = prev && norm(prev).length >= 4 && norm(t).startsWith(norm(prev)) ? prev : '';
+      }
+      if (r && r.isFinal) {
+        if (sess.fin[i]) continue;
+        sess.fin[i] = true;
+        sess.got[i] = t;
+        const add = rest(t, base);
+        if (add.trim()) {
+          if (sess.pending) { sess.pending = ''; emit(hs.p, { text: '' }); }
+          out(sess, add);
+        }
+      } else {
+        live.push({ i, t, base });
+        pending = join(pending, rest(t, base), sess.lang);
+      }
+    }
+    sess.live = live;
+    hold(sess, pending);
+  }
+  function finish(sess, reason) {
+    if (cur !== sess) return;
+    settle(sess);
+    clearTimeout(sess.stopT);
+    clearTimeout(sess.fatalT);
+    cur = null;
+    // a recognizer that has not ended yet would keep the microphone: end it now
+    if (sess.rec && !sess.rec.__ended) { try { sess.rec.abort(); } catch (e) { /* already stopped */ } }
+    setState('idle', reason);
+    for (const r of sess.waiters.splice(0)) r();
+  }
+  function failed(sess, rec, ev) {
+    if (cur !== sess || sess.rec !== rec) return;
+    const e = String((ev && ev.error) || '');
+    if (document.hidden) sess.fatal = 'hidden';
+    else if (e === 'no-speech' || e === 'aborted') return;   // the end event follows; keep listening
+    else if (e === 'not-allowed') sess.fatal = sess.listened ? 'restart_failed' : 'not_granted';
+    else if (e === 'service-not-allowed') sess.fatal = 'service_off';   // speech recognition is off for the whole device
+    else if (e === 'language-not-supported') sess.fatal = 'unavailable';
+    else if (e === 'audio-capture') sess.fatal = 'no_mic';
+    else if (e === 'network') sess.fatal = 'network';
+    else sess.fatal = 'error';
+    clearTimeout(sess.fatalT);
+    sess.fatalT = setTimeout(() => { if (cur === sess && sess.rec === rec) finish(sess, sess.fatal); }, 1500);
+  }
+  function ended(sess, rec) {
+    if (cur !== sess || sess.rec !== rec) return;
+    settle(sess);   // what was still a guess is final now
+    if (sess.stopping || sess.fatal) return finish(sess, sess.fatal || 'stopped');
+    if (document.hidden) return finish(sess, 'hidden');
+    if (Date.now() - sess.t0 > MAX_MS) return finish(sess, 'time_limit');
+    // the browser stopped by itself (a pause, its own time limit): listen on until the person presses stop
+    sess.quick = Date.now() - sess.startedAt < 2000 ? sess.quick + 1 : 0;
+    if (sess.quick >= 3) return finish(sess, 'restart_failed');
+    try { run(sess); } catch (e) { finish(sess, 'restart_failed'); }
+  }
+  function run(sess) {
+    const rec = new SR();
+    rec.lang = sess.bcp;
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.maxAlternatives = 1;
+    // a new recognizer starts a new transcript
+    sess.rec = rec; sess.got = []; sess.fin = []; sess.live = []; sess.pending = ''; sess.startedAt = Date.now();
+    rec.onstart = () => { if (cur === sess && sess.rec === rec) { sess.listened = true; if (state === 'starting') setState('listening'); } };
+    rec.onresult = ev => heard(sess, rec, ev);
+    rec.onerror = ev => failed(sess, rec, ev);
+    rec.onend = () => { rec.__ended = true; ended(sess, rec); };
+    rec.start();
+  }
+  // leaving the page (home button, another app): stop at once and keep what was heard
+  document.addEventListener('visibilitychange', () => { if (document.hidden && cur) { cur.fatal = 'hidden'; finish(cur, 'hidden'); } });
+  return {
+    // must be called straight from the tap (iPhone asks for the microphone only then)
+    start(opts) {
+      if (cur) return Promise.resolve();
+      const lang = String((opts && opts.language) || 'ja');
+      const base = lang.split('-')[0];
+      const sess = { lang, bcp: BCP[lang] || BCP[base] || lang, t0: Date.now(), got: [], fin: [], live: [], pending: '', said: false, quick: 0, waiters: [] };
+      cur = sess;
+      setState('starting');
+      if (appleSpeech && !APPLE.includes(lang) && !APPLE.includes(base)) { setTimeout(() => finish(sess, 'unavailable'), 0); return Promise.resolve(); }
+      try { run(sess); } catch (e) { setTimeout(() => finish(sess, 'error'), 0); }
+      return Promise.resolve();
+    },
+    stop() {
+      const sess = cur;
+      if (!sess) return Promise.resolve();
+      return new Promise(resolve => {
+        sess.waiters.push(resolve);
+        if (sess.stopping) return;
+        sess.stopping = true;
+        setState('finishing');
+        try { sess.rec.stop(); } catch (e) { finish(sess, 'stopped'); return; }
+        sess.stopT = setTimeout(() => finish(sess, 'stopped'), 2500);
+      });
+    },
+    active() { return state !== 'idle'; },
+    onPartial(fn) { hs.p.add(fn); return () => hs.p.delete(fn); },
+    onFinal(fn) { hs.f.add(fn); return () => hs.f.delete(fn); },
+    onState(fn) { hs.s.add(fn); return () => hs.s.delete(fn); },
+  };
+}
+
+/* ---------- what the page's own code reads (settings, banner) ---------- */
+const W = {
+  YEN_PER_USD, MODELS, isIOS, appleSpeech, inApp,
+  key() { const k = store.get('key', ''); return typeof k === 'string' ? k : ''; },
+  hasKey() { return !!this.key(); },
+  keyHint() { const k = this.key(); return k ? '…' + k.slice(-4) : ''; },
+  setKey(k) { k = String(k || '').replace(/\s+/g, ''); return !!k && store.set('key', k); },
+  clearKey() { store.del('key'); client = null; clientKey = ''; },
+  modelChoice() { const m = store.get('model', 'opus'); return MODELS[m] ? m : 'opus'; },
+  setModel(m) { if (MODELS[m]) store.set('model', m); },
+  modelName(m) { return MODELS[m || this.modelChoice()].name; },
+  usage() {
+    const u = store.get('usage', null);
+    if (!u || u.month !== monthKey()) return { calls: 0, usd: 0, yen: 0 };
+    const usd = +u.usd || 0;
+    return { calls: u.calls | 0, usd, yen: usd * YEN_PER_USD };
+  },
+  // Can this key translate with the chosen model right now (key, balance, monthly limit)?
+  // A request with max_tokens 0 is read but not answered: it costs a few input tokens and no output.
+  async check() {
+    const choice = this.modelChoice();
+    try {
+      const cl = await getClient();
+      const p = { model: MODELS[choice].id, max_tokens: 0, messages: [{ role: 'user', content: 'ping' }], output_config: { effort: 'low' } };
+      if (choice === 'haiku') p.thinking = { type: 'disabled' };
+      await cl.messages.create(p);
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, code: errCode(e) };
+    }
+  },
+};
+window.GenbaWeb = W;
+
+let dict;
+window.claude = {
+  use(name) {
+    if (name === 'sample') return Promise.resolve(sample);
+    if (name === 'dictation') {
+      if (dict === undefined) { try { dict = makeDictation(); } catch (e) { dict = null; } }
+      return Promise.resolve(dict);
+    }
+    return Promise.resolve(null);   // no Claude voice and no permissions panel outside claude.ai
+  },
+};
+
+// with a key saved, read the SDK early so the first translation does not wait for it
+if (W.hasKey()) setTimeout(() => { loadSdk().catch(() => {}); }, 800);
+})();
+</script>
+<style>
+:root{
+  /* Layout: one 860px column. Sticky header (name + mode tabs) / scrolling log / fixed bottom dock with the two big talk buttons. */
+  --bg:#ECEDE7;
+  --surface:#FFFFFF;
+  --surface-2:#F4F4EF;
+  --ink:#1B1D18;
+  --muted:#595D54;
+  --line:#D1D3C9;
+  --hiviz:#F2BE10;
+  --stripe:#1B1D18;
+  --on-hiviz:#1B1D18;
+  --ja:#1E4D8C;
+  --ja-soft:#E0E8F4;
+  --you:#0A7454;
+  --you-soft:#DAEDE3;
+  --on-strong:#FFFFFF;
+  --knob:#FFFFFF;
+  --danger:#B3301B;
+  --scrim:rgba(14,16,12,.55);
+  --font-ui:"BIZ UDPGothic","Hiragino Sans","Hiragino Kaku Gothic ProN","Yu Gothic UI",Meiryo,system-ui,sans-serif;
+  --font-tr:"Noto Sans","BIZ UDPGothic","Hiragino Sans","Yu Gothic UI","Nirmala UI","Myanmar Text","Leelawadee UI","Khmer UI",system-ui,sans-serif;
+  --font-display:"Dela Gothic One","BIZ UDPGothic",sans-serif;
+  --tr-size:1.45rem;
+  --cap-size:1.7rem;
+  --r:14px;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#121410; --surface:#1A1D18; --surface-2:#22261F; --ink:#ECEDE5; --muted:#A3A89B; --line:#353A31;
+    --hiviz:#F2BE10; --stripe:#121410; --on-hiviz:#16180F;
+    --ja:#93B8EF; --ja-soft:#1A2A43; --you:#62D2A8; --you-soft:#11332A; --on-strong:#0E100C; --knob:#ECEDE5;
+    --danger:#FF8D72; --scrim:rgba(0,0,0,.65);
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#121410; --surface:#1A1D18; --surface-2:#22261F; --ink:#ECEDE5; --muted:#A3A89B; --line:#353A31;
+  --hiviz:#F2BE10; --stripe:#121410; --on-hiviz:#16180F;
+  --ja:#93B8EF; --ja-soft:#1A2A43; --you:#62D2A8; --you-soft:#11332A; --on-strong:#0E100C; --knob:#ECEDE5;
+  --danger:#FF8D72; --scrim:rgba(0,0,0,.65);
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+html{height:100%}
+body{min-height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--font-ui);font-size:16px;line-height:1.55;-webkit-text-size-adjust:100%;text-size-adjust:100%}
+body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset-top,0px);z-index:10;background:var(--bg)}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+button:disabled{cursor:not-allowed}
+:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+svg{display:block;fill:currentColor}
+/* text in other languages: a face with Vietnamese marks, Sinhala, Thai and the rest */
+:where([lang]:not([lang="ja"])){font-family:var(--font-tr)}
+.wrap{width:100%;max-width:860px;margin:0 auto;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+
+/* header */
+.top{position:sticky;top:env(safe-area-inset-top,0px);z-index:5;background:var(--bg)}
+.top-row{display:flex;align-items:center;flex-wrap:wrap;gap:10px 12px;padding-block:10px 8px}
+.brand{display:flex;align-items:center;gap:10px;margin-right:auto;min-width:0}
+.mark{width:26px;height:26px;border-radius:6px;flex:none;background:linear-gradient(135deg,var(--stripe) 25%,var(--hiviz) 25% 50%,var(--stripe) 50% 75%,var(--hiviz) 75%) 0 0/13px 13px}
+h1{margin:0;font:400 1.3rem/1 var(--font-display);letter-spacing:.05em;white-space:nowrap}
+.tabs{order:3;flex:1 1 100%;display:grid;grid-template-columns:repeat(3,1fr);gap:3px;padding:3px;background:var(--surface);border:1px solid var(--line);border-radius:12px}
+.tab{border:0;background:transparent;border-radius:9px;padding:8px 6px;font-weight:700;font-size:.92rem;color:var(--muted);white-space:nowrap}
+.tab[aria-selected="true"]{background:var(--ink);color:var(--bg)}
+@media (min-width:720px){.tabs{order:0;flex:0 0 auto;min-width:380px}}
+.icon-btn{width:40px;height:40px;border-radius:10px;border:1px solid var(--line);background:var(--surface);display:grid;place-items:center;flex:none;padding:0}
+.icon-btn svg{width:22px;height:22px}
+.tape{height:5px;background:linear-gradient(135deg,var(--stripe) 25%,var(--hiviz) 25% 50%,var(--stripe) 50% 75%,var(--hiviz) 75%) 0 0/14px 14px}
+body.listening .tape{height:8px;animation:tape .6s linear infinite}
+@keyframes tape{to{background-position:14px 0}}
+
+/* main */
+main{padding-bottom:calc(var(--dock-h,200px) + 20px)}
+.view{padding-top:14px}
+.banner{margin:14px 0 0;padding:10px 12px;border-radius:10px;border:1px dashed var(--muted);color:var(--muted);font-size:.9rem}
+.langbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.lang-me{padding:6px 12px;border-radius:999px;background:var(--ja-soft);color:var(--ja);font-weight:700;font-size:.92rem}
+.lb-sep{color:var(--muted)}
+.label-s{font-size:.82rem;color:var(--muted);font-weight:700}
+.chips{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.chip{border:1px solid var(--line);background:var(--surface);border-radius:999px;padding:6px 12px;font-weight:700;font-size:.92rem;line-height:1.3}
+.chip[aria-pressed="true"]{background:var(--you);border-color:var(--you);color:var(--on-strong)}
+select.chip{padding:6px 8px;max-width:10em}
+.example-note{margin:0 0 10px;font-size:.86rem;color:var(--muted)}
+
+/* talk log */
+.log{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:12px}
+.turn{max-width:min(94%,660px);border-radius:var(--r);padding:12px 14px 6px;display:flex;flex-direction:column;gap:6px;min-width:0}
+.turn.from-ja{align-self:flex-end;background:var(--ja-soft)}
+.turn.from-you{align-self:flex-start;background:var(--you-soft)}
+.turn.example{opacity:.85}
+.turn.is-speaking{box-shadow:0 0 0 3px var(--hiviz)}
+.t-head{display:flex;align-items:center;gap:6px;font-size:.8rem;color:var(--muted);flex-wrap:wrap}
+.who{font-weight:700}
+.from-ja .who{color:var(--ja)}
+.from-you .who{color:var(--you)}
+.t-head time{margin-left:auto;font-variant-numeric:tabular-nums}
+.badge{font-size:.72rem;font-weight:700;line-height:1.5;padding:0 6px;border-radius:4px;background:var(--hiviz);color:var(--on-hiviz)}
+.src{margin:0;color:var(--muted);font-size:1rem;overflow-wrap:anywhere}
+.partial{opacity:.6}
+.tr{margin:0;font:700 var(--tr-size)/1.4 var(--font-tr);overflow-wrap:anywhere}
+.back{margin:0;font-size:.88rem;color:var(--muted);overflow-wrap:anywhere}
+.back b{display:inline-block;font-size:.7rem;border:1px solid currentColor;border-radius:4px;padding:0 5px;margin-right:6px;line-height:1.45;vertical-align:.08em}
+.state{margin:0;font-size:.86rem;color:var(--muted);display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.state.err{color:var(--danger)}
+.retry{border:1px solid currentColor;background:transparent;border-radius:8px;padding:2px 10px;font-size:.82rem;font-weight:700;color:inherit}
+.acts{display:flex;gap:0 2px;flex-wrap:wrap;margin-left:-6px}
+.act{border:0;background:transparent;border-radius:8px;padding:6px 5px;display:inline-flex;align-items:center;gap:4px;color:var(--muted);font-size:.8rem;font-weight:700}
+@media (max-width:480px){.turn{max-width:100%}}
+.act svg{width:19px;height:19px}
+.act:hover{background:var(--surface)}
+.pulse{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:none;animation:pulse 1.1s ease-in-out infinite}
+.pulse.live{background:var(--danger)}
+@keyframes pulse{50%{opacity:.2}}
+
+/* dock */
+.dock{position:fixed;left:0;right:0;bottom:0;z-index:6;background:var(--surface);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom,0px)}
+.dock:not(:has(.wrap > :not([hidden]))){display:none}
+.dock .wrap{display:flex;flex-direction:column;gap:8px;padding-block:10px 12px}
+.notice{margin:0;padding:8px 12px;border-radius:10px;background:var(--surface-2);font-size:.9rem}
+.notice.err{color:var(--danger)}
+.speaking{display:flex;align-items:center;gap:10px;font-size:.9rem;font-weight:700}
+.speaking .pulse{background:var(--hiviz)}
+.speaking button{margin-left:auto;border:0;border-radius:10px;padding:6px 14px;background:var(--ink);color:var(--bg);font-weight:700;display:inline-flex;align-items:center;gap:6px}
+.speaking button svg{width:16px;height:16px}
+.composer{display:flex;gap:8px;align-items:flex-end}
+.composer textarea{flex:1;min-width:0;resize:none;border:1px solid var(--line);background:var(--surface-2);border-radius:12px;padding:10px 12px;font-size:16px;line-height:1.45;max-height:160px}
+.send{flex:none;width:48px;height:46px;border-radius:12px;border:0;background:var(--ink);color:var(--bg);display:grid;place-items:center;padding:0}
+.send svg{width:22px;height:22px}
+.mics{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.mics.one{grid-template-columns:1fr}
+.mic{min-height:66px;border:0;border-radius:16px;display:flex;align-items:center;justify-content:center;gap:10px;padding:8px 12px;text-align:left;font-weight:700;min-width:0}
+.mic svg{width:28px;height:28px;flex:none}
+.mic > span{min-width:0}
+.mic .l1{display:block;font-size:1.06rem;line-height:1.25;overflow-wrap:anywhere}
+.mic .l2{display:block;font-size:.76rem;font-weight:400;opacity:.9;line-height:1.3}
+.mic-ja{background:var(--ja);color:var(--on-strong)}
+.mic-you{background:var(--you);color:var(--on-strong)}
+.mic-cap{background:var(--ink);color:var(--bg)}
+.mic.live{background:var(--hiviz);color:var(--on-hiviz);box-shadow:inset 0 0 0 3px var(--stripe)}
+.mic:disabled{opacity:.4}
+.hint{margin:0;font-size:.84rem;color:var(--muted)}
+
+/* captions */
+.cap-panel{display:grid;gap:12px;margin-bottom:14px;padding:12px 14px;border:1px solid var(--line);border-radius:var(--r);background:var(--surface)}
+.field{display:grid;gap:6px;justify-items:start}
+.field select{border:1px solid var(--line);border-radius:10px;padding:6px 10px;background:var(--surface-2);font-weight:700;max-width:100%}
+.btn-row{display:flex;gap:8px;flex-wrap:wrap}
+.btn{border:1px solid var(--line);background:var(--surface-2);border-radius:10px;padding:8px 12px;font-weight:700;font-size:.9rem;display:inline-flex;align-items:center;gap:6px}
+.btn svg{width:18px;height:18px}
+.btn.warn{color:var(--danger)}
+.caps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}
+.cap{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:12px 14px;display:grid;gap:8px;min-width:0}
+.cap.example{opacity:.85}
+.cap-head{display:flex;gap:8px;align-items:baseline;color:var(--muted);font-size:.95rem;flex-wrap:wrap}
+.cap-head time{font-variant-numeric:tabular-nums;font-size:.8rem}
+.cap-src{overflow-wrap:anywhere;min-width:0;flex:1 1 12em}
+.cap-rows{display:grid;gap:8px}
+.cap-row{display:grid;gap:1px;min-width:0}
+.cap-lang{font-size:.74rem;font-weight:700;color:var(--you);letter-spacing:.02em}
+.cap-tr{margin:0;font:700 var(--cap-size)/1.35 var(--font-tr);overflow-wrap:anywhere}
+.cap-live{margin:12px 0 0;min-height:1.6em;color:var(--muted);font-size:1.05rem;display:flex;gap:8px;align-items:center}
+body.stage .top,body.stage .cap-panel,body.stage .composer,body.stage .banner,body.stage #capExampleNote{display:none}
+body.stage{--cap-size:clamp(2rem,5vw,3.6rem)}
+.stage-exit{position:fixed;z-index:7;top:calc(env(safe-area-inset-top,0px) + 10px);right:calc(env(safe-area-inset-right,0px) + 12px);box-shadow:0 2px 10px rgba(0,0,0,.18)}
+
+/* phrases */
+.pgroup{margin-bottom:18px}
+.pgroup h2{font-size:.95rem;margin:0 0 8px;display:flex;align-items:center;gap:8px}
+.pgroup h2::before{content:"";width:12px;height:12px;border-radius:3px;background:var(--you);flex:none}
+.pgroup.safety h2::before{background:linear-gradient(135deg,var(--stripe) 25%,var(--hiviz) 25% 50%,var(--stripe) 50% 75%,var(--hiviz) 75%) 0 0/6px 6px}
+.pgroup.mine h2::before{background:var(--ja)}
+.pgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px}
+.pwrap{position:relative;min-width:0;display:grid}
+.phrase{text-align:left;border:1px solid var(--line);background:var(--surface);border-radius:12px;padding:10px 12px;display:grid;gap:3px;min-width:0;align-content:start}
+.phrase:hover{border-color:var(--muted)}
+.pwrap .phrase{padding-right:44px}
+.pj{font-weight:700;overflow-wrap:anywhere}
+.pt{font-family:var(--font-tr);color:var(--you);font-size:.92rem;overflow-wrap:anywhere}
+.pdel{position:absolute;top:6px;right:6px;width:32px;height:32px;border:0;border-radius:8px;background:transparent;color:var(--muted);display:grid;place-items:center;padding:0}
+.pdel svg{width:18px;height:18px}
+.addp{display:flex;gap:8px;margin-top:4px}
+.addp input{flex:1;min-width:0;border:1px solid var(--line);border-radius:10px;padding:9px 12px;background:var(--surface);font-size:16px}
+
+/* dialogs */
+dialog{border:0;padding:0;border-radius:18px;background:var(--surface);color:var(--ink);width:min(720px,calc(100vw - 24px));max-height:calc(100dvh - 24px);overflow:auto}
+dialog::backdrop{background:var(--scrim)}
+.sheet{padding:18px 18px 20px;display:grid;gap:14px}
+.sheet-head{display:flex;align-items:center;gap:10px}
+.sheet-head h2{margin:0 auto 0 0;font-size:1.1rem}
+.big-body{display:grid;gap:12px;transition:transform .25s ease}
+#bigDlg.flipped .big-body{transform:rotate(180deg)}
+.big-lang{font-size:.85rem;font-weight:700;color:var(--you)}
+.big-tr{margin:0;font:700 clamp(1.8rem,6.4vw,3.2rem)/1.3 var(--font-tr);overflow-wrap:anywhere}
+.big-src{margin:0;color:var(--muted);font-size:1rem;overflow-wrap:anywhere}
+.big-acts{display:flex;gap:8px;flex-wrap:wrap}
+.big-acts .push{margin-left:auto}
+.setrow{display:flex;align-items:center;gap:12px;padding-block:11px;border-top:1px solid var(--line)}
+.setrow > span{flex:1;min-width:0}
+.setrow small{display:block;color:var(--muted);font-size:.8rem;margin-top:2px}
+.switch{appearance:none;-webkit-appearance:none;margin:0;width:48px;height:28px;border-radius:999px;background:var(--line);position:relative;flex:none;cursor:pointer;transition:background .15s}
+.switch::after{content:"";position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:var(--knob);transition:transform .15s;box-shadow:0 1px 2px rgba(0,0,0,.3)}
+.switch:checked{background:var(--you)}
+.switch:checked::after{transform:translateX(20px)}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:10px;padding:2px;gap:2px}
+.seg button{border:0;background:transparent;border-radius:8px;padding:5px 14px;font-weight:700}
+.seg button[aria-pressed="true"]{background:var(--ink);color:var(--bg)}
+.status h3{font-size:.95rem;margin:0 0 8px}
+.caplist{margin:0 0 10px;padding:0;list-style:none;display:grid;gap:6px;font-size:.9rem}
+.caplist li{display:flex;gap:8px}
+.ok{color:var(--you);font-weight:700}
+.ng{color:var(--danger);font-weight:700}
+.small{font-size:.82rem;color:var(--muted);margin:0}
+#copyArea{width:100%;border:1px solid var(--line);border-radius:10px;padding:10px;background:var(--surface-2);font-size:.9rem;resize:vertical}
+
+@media (prefers-reduced-motion:reduce){
+  body.listening .tape,.pulse{animation:none}
+  .big-body,.switch,.switch::after{transition:none}
+}
+
+/* web build: Claude API key */
+.api{display:grid;gap:10px;padding-top:14px;border-top:1px solid var(--line)}
+.api h3{font-size:.95rem;margin:0}
+.keyrow{display:flex;gap:8px}
+.keyrow input{flex:1;min-width:0;border:1px solid var(--line);border-radius:10px;padding:9px 12px;background:var(--surface);font-size:16px}
+.api-state{margin:0;font-size:.88rem;font-weight:700}
+.api-state.ok{color:var(--you)}
+.api-state.err{color:var(--danger)}
+.howto summary{cursor:pointer;font-weight:700;font-size:.9rem}
+.howto ol{margin:8px 0 0;padding-left:1.3em;display:grid;gap:5px;font-size:.85rem}
+.howto a{color:var(--ja)}
+.build{font-size:.75rem;color:var(--muted);margin:6px 0 0}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="wrap top-row">
+    <div class="brand"><span class="mark" aria-hidden="true"></span><h1>現場通訳</h1></div>
+    <nav class="tabs" role="tablist" aria-label="使い方を選ぶ">
+      <button class="tab" role="tab" id="tab-talk" data-view="talk" type="button" aria-selected="true">会話</button>
+      <button class="tab" role="tab" id="tab-caption" data-view="caption" type="button" aria-selected="false">朝礼・字幕</button>
+      <button class="tab" role="tab" id="tab-phrases" data-view="phrases" type="button" aria-selected="false">定型文</button>
+    </nav>
+    <button class="icon-btn" id="openSettings" type="button" aria-label="設定" title="設定"></button>
+  </div>
+  <div class="tape" aria-hidden="true"></div>
+</header>
+
+<main class="wrap" id="main">
+  <p class="banner" id="banner" hidden></p>
+
+  <section class="view" id="view-talk" aria-labelledby="tab-talk">
+    <div class="langbar">
+      <span class="lang-me">日本語</span><span class="lb-sep" aria-hidden="true">⇄</span>
+      <div class="chips" id="talkChips" role="group" aria-label="相手の言葉"></div>
+    </div>
+    <p class="example-note" id="exampleNote">例：会話はこのように出ます。下のボタンを押して話すと始まります。</p>
+    <ol class="log" id="log"></ol>
+  </section>
+
+  <section class="view" id="view-caption" aria-labelledby="tab-caption" hidden>
+    <div class="cap-panel">
+      <div class="field"><label class="label-s" for="capSrc">話す言葉</label><select id="capSrc"></select></div>
+      <div class="field"><span class="label-s" id="capChipsLabel">字幕にする言葉（3つまで）</span><div class="chips" id="capChips" role="group" aria-labelledby="capChipsLabel"></div></div>
+      <div class="btn-row">
+        <button class="btn" id="capStage" type="button">大きく表示</button>
+        <button class="btn" id="capCopy" type="button">記録をコピー</button>
+        <button class="btn warn" id="capClear" type="button">字幕を消す</button>
+      </div>
+    </div>
+    <p class="example-note" id="capExampleNote">例：朝礼やKYで話すと、このように字幕が出ます。</p>
+    <ol class="caps" id="caps"></ol>
+    <p class="cap-live" id="capLive" hidden></p>
+  </section>
+
+  <section class="view" id="view-phrases" aria-labelledby="tab-phrases" hidden>
+    <div class="langbar">
+      <span class="label-s">訳す言葉</span>
+      <div class="chips" id="phraseChips" role="group" aria-label="訳す言葉"></div>
+    </div>
+    <div id="phraseList"></div>
+    <form class="addp" id="addPhrase">
+      <input id="newPhrase" maxlength="120" placeholder="よく使う言葉を追加（例：足場の点検をします）" aria-label="追加する言葉" autocomplete="off">
+      <button class="btn" type="submit">追加</button>
+    </form>
+  </section>
+</main>
+
+<div class="dock" id="dock">
+  <div class="wrap">
+    <p class="notice" id="notice" role="status" aria-live="polite" hidden></p>
+    <div class="speaking" id="speakingBar" hidden><span class="pulse" aria-hidden="true"></span><span id="speakingText">読み上げ中</span><button type="button" id="stopSpeak">止める</button></div>
+    <form class="composer" id="composer">
+      <textarea id="input" rows="1" placeholder="文字で入力（どちらの言葉でも）" aria-label="翻訳する文"></textarea>
+      <button class="send" id="send" type="submit" aria-label="翻訳する" title="翻訳する"></button>
+    </form>
+    <div class="mics" id="talkMics">
+      <button class="mic mic-ja" id="micJa" type="button"></button>
+      <button class="mic mic-you" id="micYou" type="button"></button>
+    </div>
+    <div class="mics one" id="capMics" hidden>
+      <button class="mic mic-cap" id="micCap" type="button"></button>
+    </div>
+    <p class="hint" id="micHint" hidden></p>
+  </div>
+</div>
+<button class="btn stage-exit" id="stageExit" type="button" hidden>もどる</button>
+
+<dialog id="bigDlg" aria-labelledby="bigLang">
+  <div class="sheet">
+    <div class="big-body">
+      <div class="big-lang" id="bigLang"></div>
+      <p class="big-tr" id="bigTr"></p>
+      <p class="back" id="bigBack" hidden></p>
+      <p class="big-src" id="bigSrc"></p>
+      <p class="state" id="bigState" hidden></p>
+    </div>
+    <div class="big-acts">
+      <button class="btn" type="button" id="bigSpeak">読み上げ</button>
+      <button class="btn" type="button" id="bigFlip">上下反転</button>
+      <button class="btn push" type="button" id="bigClose">閉じる</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="setDlg" aria-labelledby="setTitle">
+  <div class="sheet">
+    <div class="sheet-head"><h2 id="setTitle">設定</h2><button class="icon-btn" type="button" id="setClose" aria-label="閉じる"></button></div>
+    <div>
+      <label class="setrow"><span>訳を自動で読み上げる</span><input type="checkbox" class="switch" id="setAutoSpeak"></label>
+      <label class="setrow"><span>ゆっくり読み上げる</span><input type="checkbox" class="switch" id="setSlow"></label>
+      <label class="setrow"><span>確認用の日本語を出す<small>日本語から訳した文を、もう一度日本語に戻して表示します。意味がずれていないか確かめられます。</small></span><input type="checkbox" class="switch" id="setBack"></label>
+      <label class="setrow"><span>話し終わったら自動で止める<small>会話で4秒ほど声がとぎれると、聞き取りを終えて訳を読み上げます。</small></span><input type="checkbox" class="switch" id="setAutoStop"></label>
+      <div class="setrow"><span>文字の大きさ</span><div class="seg" id="setSize" role="group" aria-label="文字の大きさ"><button type="button" data-size="0">小</button><button type="button" data-size="1">中</button><button type="button" data-size="2">大</button></div></div>
+      <div class="setrow"><span>会話の記録<small>この端末のブラウザにだけ残ります。</small></span><div class="btn-row"><button class="btn" type="button" id="logCopy">コピー</button><button class="btn warn" type="button" id="logClear">消す</button></div></div>
+    </div>
+    <section class="api" aria-labelledby="apiTitle">
+      <h3 id="apiTitle">翻訳（Claude の API）</h3>
+      <p class="small">翻訳には Claude の APIキーが要ります。キーはこの端末のブラウザにだけ保存され、Claude（Anthropic）にだけ送られます。</p>
+      <form class="keyrow" id="apiForm" autocomplete="off">
+        <input id="apiKey" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="APIキー">
+        <button class="btn" type="submit">保存</button>
+      </form>
+      <p class="api-state" id="apiState" role="status" hidden></p>
+      <div class="btn-row"><button class="btn" type="button" id="apiCheck">キーを確かめる</button><button class="btn warn" type="button" id="apiDel">キーを消す</button></div>
+      <div class="setrow"><span>翻訳のモデル<small id="modelNote"></small></span><div class="seg" id="setModel" role="group" aria-label="翻訳のモデル"><button type="button" data-model="opus">Opus</button><button type="button" data-model="haiku">Haiku</button></div></div>
+      <p class="small" id="apiUsage"></p>
+      <details class="howto">
+        <summary>APIキーの作り方</summary>
+        <ol>
+          <li><a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener">Claude Console（platform.claude.com）</a>を開いてログインします（claude.ai とは別の登録が要ることがあります）。</li>
+          <li>「Create Key」でキーを作り、表示されたキー（sk-ant- で始まる長い文字）をコピーします。キーは作ったときにしか表示されません。</li>
+          <li>上の欄に貼り付けて「保存」を押します。</li>
+          <li>使うには API の残高（クレジット）が要ります。Console の「Billing」で入れます。Max・Team プランの人は、毎月の API クレジットを使えることがあります（claude.ai の「設定」→「請求」）。</li>
+          <li>Console で月の利用上限（Limits）を決めておくと安心です。キーをなくしたときは Console で無効にできます。</li>
+        </ol>
+      </details>
+    </section>
+    <div class="status">
+      <h3>この画面で使える機能</h3>
+      <ul class="caplist" id="capList"></ul>
+      <p class="small">音声入力と読み上げは、この端末のブラウザの機能を使います（iPhone は Safari、Android とパソコンは Chrome）。翻訳は Claude の API で行い、APIキーの持ち主に料金がかかります。</p>
+      <p class="build">web版 2026-11-27 07:55</p>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="copyDlg" aria-labelledby="copyTitle">
+  <div class="sheet">
+    <div class="sheet-head"><h2 id="copyTitle">コピーする文</h2><button class="icon-btn" type="button" id="copyClose" aria-label="閉じる"></button></div>
+    <p class="small">自動でコピーできませんでした。下の文を選んでコピーしてください。</p>
+    <textarea id="copyArea" readonly rows="10"></textarea>
+  </div>
+</dialog>
+
+<script>
+(() => {
+'use strict';
+
+/* ---------- icons (static markup) ---------- */
+const ICON = {
+  mic: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg>',
+  stop: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
+  speak: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 4V5L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 8v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.06a7 7 0 0 1 0 13.48v2.06a9 9 0 0 0 0-17.6z"/></svg>',
+  big: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h6v2H6v4H4V4zm10 0h6v6h-2V6h-4V4zM4 14h2v4h4v2H4v-6zm14 0h2v6h-6v-2h4v-4z"/></svg>',
+  redo: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.65 6.35A8 8 0 1 0 19.73 14h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>',
+  copy: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h11v13h-2V5H8V3zM5 7h11v14H5V7zm2 2v10h7V9H7z"/></svg>',
+  send: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20l18-8L3 4v6l12 2-12 2v6z"/></svg>',
+  flip: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5V2L8 6l4 4V7a5 5 0 1 1-5 5H5a7 7 0 1 0 7-7z"/></svg>',
+  close: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.4 5 5 6.4 10.6 12 5 17.6 6.4 19l5.6-5.6 5.6 5.6 1.4-1.4-5.6-5.6L19 6.4 17.6 5 12 10.6z"/></svg>',
+  tune: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h10v2H3V6zm13-2h2v2h3v2h-3v2h-2V4zM3 16h3v-2h2v6H6v-2H3v-2zm9 0h9v2h-9v-2z"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6l1 2h4v2H4V5h4l1-2zM6 9h12l-1 12H7L6 9z"/></svg>',
+  screen: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v12H3V5zm2 2v8h14V7H5zm3 12h8v2H8v-2z"/></svg>',
+};
+
+/* ---------- languages ---------- */
+const LANGS = [
+  { code: 'vi', ja: 'ベトナム語', native: 'Tiếng Việt', en: 'Vietnamese', tag: 'vi', dict: 'vi', tts: 'vi', bcp: 'vi-VN' },
+  { code: 'id', ja: 'インドネシア語', native: 'Bahasa Indonesia', en: 'Indonesian', tag: 'id', dict: 'id', tts: 'id', bcp: 'id-ID' },
+  { code: 'si', ja: 'シンハラ語', native: 'සිංහල', en: 'Sinhala', tag: 'si', dict: 'si', tts: 'si', bcp: 'si-LK' },
+  { code: 'ta', ja: 'タミル語', native: 'தமிழ்', en: 'Tamil', tag: 'ta', dict: 'ta', tts: 'ta', bcp: 'ta-LK' },
+  { code: 'en', ja: '英語', native: 'English', en: 'English', tag: 'en', dict: 'en', tts: 'en', bcp: 'en-US' },
+  { code: 'zh', ja: '中国語', native: '中文', en: 'Simplified Chinese', tag: 'zh-Hans', dict: 'zh', tts: 'zh', bcp: 'zh-CN' },
+  { code: 'tl', ja: 'フィリピン語', native: 'Filipino', en: 'Filipino (Tagalog)', tag: 'fil', dict: 'tl', tts: 'fil', bcp: 'fil-PH' },
+  { code: 'my', ja: 'ミャンマー語', native: 'မြန်မာ', en: 'Burmese', tag: 'my', dict: 'my', tts: 'my', bcp: 'my-MM' },
+  { code: 'ne', ja: 'ネパール語', native: 'नेपाली', en: 'Nepali', tag: 'ne', dict: 'ne', tts: 'ne', bcp: 'ne-NP' },
+  { code: 'km', ja: 'クメール語', native: 'ខ្មែរ', en: 'Khmer', tag: 'km', dict: 'km', tts: 'km', bcp: 'km-KH' },
+  { code: 'th', ja: 'タイ語', native: 'ไทย', en: 'Thai', tag: 'th', dict: 'th', tts: 'th', bcp: 'th-TH' },
+  { code: 'mn', ja: 'モンゴル語', native: 'Монгол', en: 'Mongolian (Cyrillic script)', tag: 'mn', dict: 'mn', tts: 'mn', bcp: 'mn-MN' },
+  { code: 'bn', ja: 'ベンガル語', native: 'বাংলা', en: 'Bengali', tag: 'bn', dict: 'bn', tts: 'bn', bcp: 'bn-BD' },
+  { code: 'uz', ja: 'ウズベク語', native: 'Oʻzbekcha', en: 'Uzbek (Latin script)', tag: 'uz', dict: 'uz', tts: 'uz', bcp: 'uz-UZ' },
+  { code: 'ko', ja: '韓国語', native: '한국어', en: 'Korean', tag: 'ko', dict: 'ko', tts: 'ko', bcp: 'ko-KR' },
+  { code: 'pt', ja: 'ポルトガル語', native: 'Português', en: 'Brazilian Portuguese', tag: 'pt-BR', dict: 'pt-BR', tts: 'pt-BR', bcp: 'pt-BR' },
+  { code: 'es', ja: 'スペイン語', native: 'Español', en: 'Spanish', tag: 'es', dict: 'es', tts: 'es', bcp: 'es-ES' },
+];
+const JA = { code: 'ja', ja: '日本語', native: '日本語', en: 'Japanese', tag: 'ja', dict: 'ja', tts: 'ja', bcp: 'ja-JP' };
+const LANG = {};
+for (const l of [JA, ...LANGS]) LANG[l.code] = l;
+
+/* Japanese site words the translator must not take literally. */
+const GLOSSARY = [
+  'ネコ/ネコ車 = wheelbarrow', '手元 = helper (assistant worker)', '段取り = preparation', '墨/墨出し = layout lines / marking out lines',
+  '逃げ墨 = offset reference line', '型枠 = formwork', 'バラシ = stripping formwork', '鉄筋 = rebar', '配筋 = placing rebar',
+  '生コン = ready-mixed concrete', '打設/コン打ち = pouring concrete', '養生 = protective covering, or concrete curing (by context)',
+  'ハツリ = chipping concrete', 'ケレン = scraping a surface clean', '足場 = scaffolding', '単管 = steel scaffold tube', '番線 = tie wire',
+  '玉掛け = slinging a load for a crane', '吊り荷 = suspended load', 'ユニック = truck-mounted crane', 'ユンボ/バックホウ = excavator',
+  '開口/開口部 = floor or wall opening', '安全帯/フルハーネス = full-body safety harness', '親綱 = lifeline rope',
+  'KY/KY活動 = hazard prediction meeting', 'ヒヤリハット = near miss', '朝礼 = morning meeting', '搬入 = bringing materials in',
+  '荷揚げ = carrying materials up to the floor', 'LGS/軽鉄 = light-gauge steel studs', 'ボード = gypsum board', 'アンカー = anchor bolt',
+  'コア抜き = core drilling', '根切り = excavation', '埋め戻し = backfilling', '転圧 = compaction', '天端 = top level', 'レベル = height level',
+  '通り芯 = grid line', '職長 = foreman', '元請 = main contractor', '監督 = site supervisor', '詰所 = site rest room', '片付け = tidying up',
+  'お疲れさま = thank you for your work',
+].join('; ');
+
+const PHRASES = [
+  { cat: '安全', key: 'safety', items: [
+    'ヘルメットのあご紐をしっかり締めてください。',
+    'フルハーネスのフックを必ず掛けてください。',
+    '吊り荷の下に入らないでください。',
+    '重機に近づかないでください。',
+    '足元に気をつけてください。',
+    '開口部に注意してください。',
+    '危ないと思ったら、すぐに作業を止めて知らせてください。',
+    '水分と塩分をこまめにとってください。',
+    'ここは立入禁止です。',
+    '保護メガネと手袋をつけてください。',
+  ] },
+  { cat: '作業の指示', key: 'work', items: [
+    '今日の作業を説明します。',
+    'この材料をあそこまで運んでください。',
+    'ここを片付けて、掃除してください。',
+    'この道具を使ってください。',
+    '寸法をもう一度確認してください。',
+    'ゆっくり、丁寧にやってください。',
+    '一緒にやりましょう。',
+    '終わったら教えてください。',
+    '休憩にしましょう。',
+    '今日の作業はここまでです。お疲れさまでした。',
+  ] },
+  { cat: '確認・体調', key: 'check', items: [
+    'わかりましたか？',
+    'もう一度言ってください。',
+    'ゆっくり話してください。',
+    '体調はどうですか？',
+    'どこか痛いところはありますか？',
+    '何か困っていることはありますか？',
+    '質問はありますか？',
+    'やって見せてください。',
+  ] },
+  { cat: '予定・連絡', key: 'plan', items: [
+    '明日は朝8時に現場集合です。',
+    '朝礼を始めます。集まってください。',
+    '明日は雨なので、作業は休みです。',
+    '遅れるときは必ず電話してください。',
+    '明日の持ち物を確認してください。',
+  ] },
+];
+
+const exTurn = (id, from, to, time, src, tr, back) => ({ id, from, to, time, example: true, live: false, listen: 'idle', partial: '', chunks: [{ raw: src, src, tr, back: back || '', status: 'done', err: null }] });
+const EXAMPLE_TURNS = [
+  exTurn('ex1', 'ja', 'vi', '07:52', '明日は朝8時に現場集合です。', 'Ngày mai tập trung tại công trường lúc 8 giờ sáng.', '明日は朝8時に現場に集合です。'),
+  exTurn('ex2', 'vi', 'ja', '07:52', 'Tôi hiểu rồi. Cần mang theo gì ạ?', 'わかりました。何を持っていけばいいですか？'),
+  exTurn('ex3', 'ja', 'vi', '07:53', 'ヘルメットと安全帯を忘れずに持ってきてください。', 'Nhớ mang theo mũ bảo hộ và dây đai an toàn.', 'ヘルメットと安全帯を忘れずに持ってきてください。'),
+];
+const exCap = (id, time, src, vi, idn) => ({ id, time, from: 'ja', src, targets: ['vi', 'id'], tr: { vi, id: idn }, status: 'done', err: null, example: true });
+const EXAMPLE_CAPS = [
+  exCap('exc1', '08:00', 'おはようございます。朝礼を始めます。', 'Chào buổi sáng. Chúng ta bắt đầu buổi họp sáng.', 'Selamat pagi. Kita mulai apel pagi.'),
+  exCap('exc2', '08:01', '今日は3階の型枠を組みます。', 'Hôm nay chúng ta lắp cốp pha tầng 3.', 'Hari ini kita memasang bekisting di lantai 3.'),
+  exCap('exc3', '08:01', '足場の上では必ずフルハーネスを使ってください。', 'Khi ở trên giàn giáo, nhất định phải đeo dây đai an toàn toàn thân.', 'Saat di atas perancah, wajib memakai full body harness.'),
+];
+
+const ERR_TEXT = {
+  nosample: '翻訳は claude.ai でこのページを開いたときに使えます。',
+  not_granted: '翻訳（Claude）が許可されていません。このページの「権限」で許可してください。',
+  sampling_disabled: 'このアカウントでは翻訳（Claude）が使えません。',
+  not_declared: 'この版では翻訳が使えません。',
+  capability_disabled: 'この画面では翻訳が使えません。',
+  capability_removed: 'このアプリの版では翻訳が使えません。アプリを更新してください。',
+  rate_limited: '翻訳の回数が多すぎます。少し待ってから「もう一度」を押してください。',
+  session_expired: 'claude.ai にもう一度ログインしてください。',
+  refused: 'この文は訳せませんでした。言い方を変えてください。',
+  empty_completion: '訳が返ってきませんでした。もう一度押してください。',
+  partial: '一部の言葉が訳せませんでした。',
+  prompt_too_large: '文が長すぎます。短く区切ってください。',
+  invalid_request: '翻訳の呼び出しに失敗しました。',
+  interrupted: '前回の翻訳が途中で止まっています。',
+  upstream_error: '通信に失敗しました。もう一度押してください。',
+};
+// web build: what the Claude API can answer, in words for the site
+Object.assign(ERR_TEXT, {
+  no_key: '翻訳するには、設定で Claude の APIキーを入れてください。',
+  bad_key: 'APIキーが正しくないか、使えなくなっています。設定で入れ直してください。',
+  forbidden: 'このAPIキーでは翻訳が使えません。Console でキーを確かめてください。',
+  no_credit: 'API の残高（クレジット）が足りません。Console で残高を入れてから「もう一度」を押してください。',
+  model_unavailable: '選んだモデルがこのキーでは使えません。設定でモデルを変えてください。',
+  overloaded: 'Claude が混み合っています。少し待ってから「もう一度」を押してください。',
+  network: '通信できませんでした。電波を確かめて「もう一度」を押してください。',
+  rate_limited: '翻訳の回数が多すぎるか、利用上限に達しました。少し待ってから「もう一度」を押してください。',
+  spend_limit: 'Console で決めた API の利用上限に達しました。上限を上げるか、来月まで待ってください。',
+  invalid_request: '翻訳の呼び出しに失敗しました。もう一度押してください。',
+  old_browser: 'この端末のブラウザが古いため、翻訳が使えません。iPhone は iOS 16.4 以上にしてください。',
+  cancelled: '翻訳を止めました。',
+});
+const OFF_CODES = ['not_granted', 'sampling_disabled', 'not_declared', 'capability_disabled', 'capability_removed', 'no_key', 'bad_key', 'forbidden', 'old_browser'];
+const NO_RETRY = [...OFF_CODES, 'nosample'];
+
+/* ---------- helpers ---------- */
+const $ = (s, r = document) => r.querySelector(s);
+const uniq = a => [...new Set(a)];
+const pad = n => String(n).padStart(2, '0');
+const hhmm = (d = new Date()) => pad(d.getHours()) + ':' + pad(d.getMinutes());
+let seq = 0;
+const uid = () => Date.now().toString(36) + '-' + (seq++).toString(36);
+const clip = (s, n) => (s.length > n ? s.slice(0, n) + '…' : s);
+
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  if (props) {
+    for (const k of Object.keys(props)) {
+      const v = props[k];
+      if (v == null || v === false) continue;
+      if (k === 'class') el.className = v;
+      else if (k === 'text') el.textContent = v;
+      else if (k === 'icon') el.insertAdjacentHTML('afterbegin', ICON[v] || '');
+      else if (k.slice(0, 2) === 'on' && typeof v === 'function') el.addEventListener(k.slice(2), v);
+      else el.setAttribute(k, v === true ? '' : String(v));
+    }
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid);
+  return el;
+}
+
+/* ---------- storage (per browser only) ---------- */
+const NS = 'genba-tsuyaku/v1:';
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(NS + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(NS + k, JSON.stringify(v)); } catch (e) { /* storage blocked: keep working in memory */ } },
+};
+
+const DEF = { partner: 'vi', recents: ['vi', 'id', 'si'], autoSpeak: true, slow: false, backCheck: true, autoStop: true, size: 1, capSrc: 'ja', capTargets: ['vi'], custom: [] };
+const S = Object.assign({}, DEF, store.get('settings', {}) || {});
+if (!LANG[S.partner] || S.partner === 'ja') S.partner = 'vi';
+S.recents = uniq((Array.isArray(S.recents) ? S.recents : []).filter(c => LANG[c] && c !== 'ja')).slice(0, 3);
+for (const c of DEF.recents) if (S.recents.length < 3 && !S.recents.includes(c)) S.recents.push(c);
+if (!LANG[S.capSrc]) S.capSrc = 'ja';
+S.capTargets = uniq((Array.isArray(S.capTargets) ? S.capTargets : []).filter(c => LANG[c] && c !== S.capSrc)).slice(0, 3);
+if (!S.capTargets.length) S.capTargets = [S.capSrc === 'ja' ? S.partner : 'ja'];
+S.custom = uniq((Array.isArray(S.custom) ? S.custom : []).filter(x => typeof x === 'string' && x.trim()).map(x => x.trim())).slice(0, 60);
+S.size = [0, 1, 2].includes(S.size) ? S.size : 1;
+for (const k of ['autoSpeak', 'slow', 'backCheck', 'autoStop']) S[k] = !!S[k];
+function saveSettings() {
+  store.set('settings', { partner: S.partner, recents: S.recents, autoSpeak: S.autoSpeak, slow: S.slow, backCheck: S.backCheck, autoStop: S.autoStop, size: S.size, capSrc: S.capSrc, capTargets: S.capTargets, custom: S.custom });
+}
+
+function cleanChunk(c) {
+  const ok = c && (c.status === 'done' || c.status === 'truncated');
+  return { raw: String((c && (c.raw || c.src)) || ''), src: String((c && c.src) || ''), tr: String((c && c.tr) || ''), back: String((c && c.back) || ''), status: ok ? c.status : 'error', err: ok ? null : 'interrupted' };
+}
+let turns = (Array.isArray(store.get('turns', [])) ? store.get('turns', []) : [])
+  .filter(t => t && LANG[t.from] && LANG[t.to] && Array.isArray(t.chunks) && t.chunks.length)
+  .map(t => ({ id: String(t.id || uid()), time: String(t.time || ''), from: t.from, to: t.to, chunks: t.chunks.map(cleanChunk), live: false, listen: 'idle', partial: '' }));
+let caps = (Array.isArray(store.get('caps', [])) ? store.get('caps', []) : [])
+  .filter(c => c && LANG[c.from] && Array.isArray(c.targets) && c.targets.every(t => LANG[t]) && typeof c.src === 'string')
+  .map(c => ({ id: String(c.id || uid()), time: String(c.time || ''), from: c.from, src: c.src, targets: c.targets, tr: (c.tr && typeof c.tr === 'object') ? c.tr : {}, status: c.status === 'done' || c.status === 'truncated' ? c.status : 'error', err: c.status === 'done' || c.status === 'truncated' ? null : 'interrupted' }));
+let pcache = store.get('phrases', {});
+if (!pcache || typeof pcache !== 'object' || Array.isArray(pcache)) pcache = {};
+
+let saveTurnT = 0, saveCapT = 0;
+function saveTurnsSoon() {
+  clearTimeout(saveTurnT);
+  saveTurnT = setTimeout(() => store.set('turns', turns.filter(t => !t.live).slice(-150).map(t => ({ id: t.id, time: t.time, from: t.from, to: t.to, chunks: t.chunks.map(c => ({ raw: c.raw, src: c.src, tr: c.tr, back: c.back, status: c.status, err: c.err })) }))), 400);
+}
+function saveCapsSoon() {
+  clearTimeout(saveCapT);
+  saveCapT = setTimeout(() => store.set('caps', caps.slice(-300).map(c => ({ id: c.id, time: c.time, from: c.from, src: c.src, targets: c.targets, tr: c.tr, status: c.status, err: c.err }))), 400);
+}
+
+/* ---------- platform capabilities ---------- */
+// undefined = still asking the viewer runtime, null = not offered in this view
+const cap = { sample: undefined, dictation: undefined, tts: undefined, ttsLangs: null, sampleOff: null, dictOff: null, ttsOff: false, ttsGone: false, dictUnavail: new Set(), cooldownUntil: 0 };
+let perms = null; // the platform's Permissions panel, when this view has one
+function use(name) {
+  try {
+    const c = window.claude;
+    if (!c || typeof c.use !== 'function') return Promise.resolve(null);
+    return Promise.resolve(c.use(name)).catch(() => null);
+  } catch (e) { return Promise.resolve(null); }
+}
+let samplePromise = null;
+async function getSample() {
+  if (cap.sample === undefined && samplePromise) await samplePromise;
+  return cap.sample || null;
+}
+function failCode(e) {
+  const code = (e && typeof e.code === 'string' && e.code) || 'upstream_error';
+  if (OFF_CODES.includes(code)) { cap.sampleOff = code; refreshCaps(); }
+  if (code === 'rate_limited') cap.cooldownUntil = Date.now() + 15000;
+  return code;
+}
+function sampleBlocked() {
+  if (cap.sampleOff) return cap.sampleOff;
+  if (!cap.sample) return 'nosample';
+  if (Date.now() < cap.cooldownUntil) return 'rate_limited';
+  return null;
+}
+// At most two quick calls to Claude at once; the rest wait their turn here instead of flooding the platform.
+// A careful re-translation (default tier, can think for up to a minute) goes straight through, so it never holds up live translation.
+const asking = { running: 0, waiting: [] };
+function askNext() { if (asking.running < 2 && asking.waiting.length) asking.waiting.shift()(); }
+function ask(input, opts) {
+  if (opts.modelTier !== 'quick') {
+    if (Date.now() < cap.cooldownUntil) return Promise.reject({ code: 'rate_limited', message: 'cooling down' });
+    try { return Promise.resolve(cap.sample(input, opts)); } catch (e) { return Promise.reject(e); }
+  }
+  return new Promise((resolve, reject) => {
+    const run = () => {
+      if (Date.now() < cap.cooldownUntil) { reject({ code: 'rate_limited', message: 'cooling down' }); askNext(); return; }
+      asking.running++;
+      let p;
+      try { p = cap.sample(input, opts); } catch (e) { p = Promise.reject(e); }
+      Promise.resolve(p).then(resolve, reject).then(() => { asking.running--; askNext(); });
+    };
+    if (asking.running < 2) run(); else asking.waiting.push(run);
+  });
+}
+
+/* ---------- prompt + reply parsing ---------- */
+// web build: the fixed instructions come first and never change, so the API serves them from its prompt cache
+// (platform.js sends everything before "=== Task ===" as the system prompt).
+const PROMPT_HEAD = [
+  'You are the interpreter on a Japanese construction site. You help Japanese site staff and foreign workers (mostly technical intern trainees) understand each other.',
+  '',
+  'Rules:',
+  '- Use short, plain, natural sentences that a worker understands at once. Keep the intent: an instruction stays an instruction, a question stays a question.',
+  '- Never soften a safety warning or a prohibition.',
+  '- Keep numbers, times, dates, quantities and units exactly as given. Add nothing that was not said.',
+  '- Keep names of people, companies and places; write Japanese ones as they are pronounced.',
+  '- Japanese site words and what they mean (do not translate them literally): ' + GLOSSARY + '.',
+  '- When you write Japanese, use polite です/ます form.',
+  '- Speech comes from speech recognition, so words may be misheard and punctuation may be missing. Translate what the speaker most likely meant.',
+  '- Earlier sentences and recent conversation are given for context only. Never translate them again.',
+].join('\n');
+function buildPrompt({ from, targets, back, src, prior, priorLabel, context, phrase }) {
+  const F = LANG[from].en;
+  const L = [PROMPT_HEAD, '', '=== Task ===', ''];
+  L.push(`Translate the ${F} ${phrase ? 'phrase (typed, not speech)' : 'speech'} below into ${targets.map(t => LANG[t].en).join(', ')}.`);
+  if (prior) L.push('', (priorLabel || 'Earlier part of the same speech, already translated (context only, do not translate it again)') + ':', clip(prior, 600));
+  if (context && context.length) L.push('', 'Recent conversation (context only):', ...context.map(s => '- ' + s));
+  L.push('', `${phrase ? 'Phrase' : 'Speech'} (${F}):`, '"""', src, '"""', '');
+  L.push('Reply with only the following lines, one line each, and nothing else:');
+  for (const t of targets) L.push(`[${t}] the ${LANG[t].en} translation`);
+  if (back) L.push(`[check] your ${LANG[targets[0]].en} translation put back into plain Japanese, so the speaker can confirm the meaning`);
+  return L.join('\n');
+}
+function parseTagged(text) {
+  const out = {};
+  let cur = null;
+  const pre = [];
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (/^\*{0,2}\[[^\]]*$/.test(line)) continue; // a tag still being written, e.g. "[che"
+    const m = line.match(/^\*{0,2}\[\s*([a-z]{2,3}(?:-[a-z0-9]{2,8})?|check)\s*\]\*{0,2}\s*[:：]?\s*(.*)$/i);
+    if (m) { cur = m[1].toLowerCase(); out[cur] = out[cur] ? out[cur] + ' ' + m[2] : m[2]; }
+    else if (cur) out[cur] += ' ' + line;
+    else pre.push(line);
+  }
+  if (pre.length) out._pre = pre.join(' ');
+  return out;
+}
+const ALIAS = { tl: ['fil', 'tgl'], zh: ['zh-cn', 'zh-hans', 'cn'], pt: ['pt-br', 'br'], ja: ['jp', 'jpn'], vi: ['vn'], si: ['sin'], my: ['mm'] };
+function pick(p, lang, single, final) {
+  for (const k of [lang, ...(ALIAS[lang] || [])]) if (p[k] != null && p[k].trim()) return p[k].trim();
+  if (single) {
+    // one stray tag (e.g. [vn]) or an untagged answer; a [check] line or a [ja] back-translation is never the answer
+    const ks = Object.keys(p).filter(k => k !== 'check' && k !== '_pre' && k !== 'ja');
+    if (lang !== 'ja' && ks.length === 1 && p[ks[0]].trim()) return p[ks[0]].trim();
+    if (!ks.length && final && p._pre) return p._pre.trim();
+  }
+  return '';
+}
+function backOfReply(p, to) { return (p.check || (to !== 'ja' ? p.ja : '') || '').trim(); }
+
+/* ---------- dictation (platform speech-to-text) ---------- */
+const Dict = {
+  st: 'idle', session: null, last: null,
+  bind(d) {
+    d.onPartial(e => { const s = this.session || this.last; if (s && s.onPartial) s.onPartial(String((e && e.text) || '')); });
+    d.onFinal(e => { const s = this.session || this.last; if (s && s.onFinal) s.onFinal(String((e && e.text) || '')); });
+    d.onState(e => this.onState(e || {}));
+  },
+  // call straight from the click: nothing may be awaited before d.start()
+  start(sess) {
+    const d = cap.dictation;
+    if (!d || this.session) return false;
+    this.session = sess; this.last = sess; this.st = 'starting';
+    let p;
+    try { p = sess.dict ? d.start({ language: sess.dict }) : d.start(); } catch (e) { p = Promise.reject(e); }
+    Promise.resolve(p).catch(err => {
+      const code = (err && err.code) || 'upstream_error';
+      if (this.session === sess) { this.session = null; this.st = 'idle'; }
+      if (!sess.ended) { sess.ended = true; if (sess.onEnd) sess.onEnd(code); }
+      renderDock();
+    });
+    if (sess.onState) sess.onState('starting');
+    renderDock();
+    return true;
+  },
+  stop() { const d = cap.dictation; if (d && this.session) d.stop().catch(() => {}); },
+  onState({ state, reason }) {
+    this.st = state || 'idle';
+    if (this.st === 'listening' && cap.dictOff === 'not_granted') { cap.dictOff = null; paintCapList(); } // allowed again from the Permissions menu
+    const s = this.session;
+    if (s && s.onState) s.onState(this.st);
+    if (this.st === 'idle' && s) {
+      this.session = null;
+      if (!s.ended) { s.ended = true; if (s.onEnd) s.onEnd(reason || 'stopped'); }
+    }
+    renderDock();
+  },
+};
+function dictCode(lang) {
+  if (lang === 'ja') return (navigator.language || '').toLowerCase().startsWith('ja') ? null : 'ja';
+  return LANG[lang].dict;
+}
+function endNotice(reason, sess, empty) {
+  switch (reason) {
+    case 'stopped': case 'viewer_stopped':
+      if (empty && sess.listened) notice('言葉が聞き取れませんでした。もう一度押して話してください。');
+      break;
+    case 'hidden': notice('画面が切り替わったので、聞き取りを止めました。'); break;
+    case 'time_limit': notice('60分たったので、聞き取りを止めました。'); break;
+    case 'not_granted': cap.dictOff = 'not_granted'; notice('マイクが許可されていません。文字でも入力できます。', 'err'); break;
+    case 'dismissed': notice('マイクの確認が閉じられました。もう一度ボタンを押してください。'); break;
+    case 'unavailable': case 'invalid_argument':
+      if (!sess.dict) { cap.dictOff = 'unavailable'; notice('この画面では音声入力が使えません。文字で入力してください。', 'err'); }
+      else { cap.dictUnavail.add(sess.lang); notice(LANG[sess.lang].ja + 'の音声入力は使えません。文字で入力してください。', 'err'); }
+      break;
+    case 'rate_limited': notice('音声入力が混み合っています。少し待ってから、もう一度押してください。'); break;
+    case 'no_gesture': notice('もう一度ボタンを押してください。'); break;
+    case 'service_off': notice(GenbaWeb.isIOS ? '音声認識がオフになっています。iPhone の「設定」→「一般」→「キーボード」で「音声入力」をオンにしてください。' : 'このブラウザでは音声認識が使えません。文字で入力してください。', 'err'); break;
+    case 'no_mic': notice('マイクが見つかりません。文字で入力してください。', 'err'); break;
+    case 'network': notice('音声認識の通信に失敗しました。電波を確かめて、もう一度押してください。', 'err'); break;
+    case 'restart_failed': notice('聞き取りが止まりました。続けるときは、もう一度ボタンを押してください。'); break;
+    default: notice('マイクか音声認識でエラーが起きました。もう一度押してください。', 'err');
+  }
+  renderDock();
+  paintCapList();
+}
+
+/* ---------- speaking (Claude voice, else the device's own voice) ---------- */
+function browserVoice(lang) {
+  try {
+    if (!('speechSynthesis' in window)) return null;
+    const want = LANG[lang].bcp.toLowerCase(), pre = want.split('-')[0];
+    const vs = window.speechSynthesis.getVoices() || [];
+    const norm = v => String(v.lang || '').toLowerCase().replace('_', '-');
+    return vs.find(v => norm(v) === want) || vs.find(v => norm(v).split('-')[0] === pre) || (lang === 'tl' ? vs.find(v => /^(fil|tl)/.test(norm(v))) : null) || null;
+  } catch (e) { return null; }
+}
+function ttsHas(lang) {
+  if (!cap.ttsLangs) return true;
+  const base = LANG[lang].tts.split('-')[0].toLowerCase();
+  return cap.ttsLangs.includes(base) || (lang === 'tl' && cap.ttsLangs.includes('tl'));
+}
+// `manual` = the viewer pressed a speak button; automatic read-aloud stays quiet about problems.
+const Speech = {
+  state: 'idle', mode: null, id: null, lang: null, utt: null, token: null, watch: 0, unlocked: false,
+  claudeOk() { return !!cap.tts && !cap.ttsOff && !cap.ttsGone; },
+  can(lang) {
+    if (cap.ttsOff) return false;
+    if (this.claudeOk()) return true;
+    return !!browserVoice(lang);
+  },
+  active(id) { return this.state !== 'idle' && this.id === id; },
+  // iPhone/iPad: the device voice plays only after it has spoken once inside a tap
+  unlock() {
+    if (this.unlocked || this.claudeOk() || cap.ttsOff) return;
+    try {
+      if (!('speechSynthesis' in window)) return;
+      const u = new SpeechSynthesisUtterance(' ');
+      u.volume = 0;
+      window.speechSynthesis.speak(u);
+      this.unlocked = true;
+    } catch (e) { /* no device voice */ }
+  },
+  speak(text, lang, id, manual) {
+    text = String(text || '').trim();
+    if (!text) return;
+    if (cap.ttsOff) { if (manual) notice('読み上げはこのページでオフになっています（このページの「権限」で変えられます）。'); return; }
+    const voice = browserVoice(lang);
+    if (this.claudeOk() && (ttsHas(lang) || !voice)) return this.speakClaude(text, lang, id, manual);
+    if (voice) return this.speakBrowser(text, lang, id, voice);
+    if (manual) notice(LANG[lang].ja + 'の読み上げは、この端末では使えません。');
+  },
+  async speakClaude(text, lang, id, manual) {
+    // a refused call leaves the reading under way alone, so remember it to show it again
+    const prev = this.mode === 'claude' && this.state !== 'idle' ? { id: this.id, lang: this.lang, state: this.state } : null;
+    this.cancelBrowser();
+    const token = {};
+    // from here the platform's onState drives `state`
+    this.token = token; this.mode = 'claude'; this.id = id; this.lang = lang;
+    if (!prev) this.state = 'idle';
+    speechChanged();
+    try {
+      await cap.tts.speak(text.slice(0, 2000), { language: LANG[lang].tts, rate: S.slow ? 0.8 : 1 });
+    } catch (e) {
+      const c = e && e.code;
+      if (this.token === token) {
+        let reading = false;
+        try { reading = !!cap.tts.active(); } catch (x) { reading = false; }
+        if (reading && prev) { this.id = prev.id; this.lang = prev.lang; this.state = prev.state; }
+        else if (reading) { this.id = null; this.state = 'speaking'; } // something is still playing: keep a Stop on screen
+        else { this.mode = null; this.id = null; this.state = 'idle'; }
+        speechChanged();
+      }
+      if (c === 'not_granted') ttsOffNow();
+      else if (c === 'unavailable') { cap.ttsGone = true; refreshCaps(); if (manual) notice('いまは Claude の声が使えません。'); }
+      else if (!manual || c === 'stopped' || c === 'invalid_argument') { /* automatic read-aloud stays quiet */ }
+      else if (c === 'busy') notice('マイクを使っている間は読み上げできません。');
+      else if (c === 'rate_limited') notice('読み上げの回数が多すぎます。少し待ってからもう一度。');
+      else if (c === 'no_gesture') notice('画面を一度押してから、もう一度読み上げてください。');
+      else notice('読み上げに失敗しました。', 'err');
+    }
+  },
+  speakBrowser(text, lang, id, voice) {
+    if (this.mode === 'claude' && cap.tts) cap.tts.stop().catch(() => {});
+    this.cancelBrowser();
+    const u = new SpeechSynthesisUtterance(text);
+    u.voice = voice; u.lang = voice.lang; u.rate = S.slow ? 0.8 : 1;
+    this.token = null; this.utt = u; this.mode = 'browser'; this.id = id; this.lang = lang; this.state = 'speaking';
+    speechChanged();
+    const done = () => { if (this.utt === u) this.endBrowser(); };
+    u.onend = done; u.onerror = done;
+    try { window.speechSynthesis.speak(u); this.unlocked = true; } catch (e) { done(); notice('読み上げに失敗しました。', 'err'); return; }
+    // some phones never send end/error: once the device voice has been quiet for 2 s, stop showing "読み上げ中"
+    clearInterval(this.watch);
+    let quiet = 0;
+    this.watch = setInterval(() => {
+      if (this.utt !== u) { clearInterval(this.watch); return; }
+      let busy = false;
+      try { busy = window.speechSynthesis.speaking || window.speechSynthesis.pending; } catch (e) { busy = false; }
+      quiet = busy ? 0 : quiet + 1;
+      if (quiet >= 2) done();
+    }, 1000);
+  },
+  endBrowser() {
+    clearInterval(this.watch);
+    this.utt = null;
+    if (this.mode === 'browser') { this.mode = null; this.id = null; this.state = 'idle'; speechChanged(); }
+  },
+  cancelBrowser() {
+    clearInterval(this.watch);
+    this.utt = null;
+    try { if ('speechSynthesis' in window) window.speechSynthesis.cancel(); } catch (e) { /* ignore */ }
+  },
+  stop() {
+    if (this.mode === 'claude' && cap.tts) cap.tts.stop().catch(() => {});
+    if (this.mode === 'browser') { this.cancelBrowser(); this.mode = null; this.id = null; this.state = 'idle'; speechChanged(); }
+  },
+  quietForMic() {
+    this.cancelBrowser();
+    if (this.mode === 'browser') { this.mode = null; this.id = null; this.state = 'idle'; speechChanged(); }
+  },
+};
+// The viewer turned reading aloud off: no voice at all from now on, not even the device's own.
+function ttsOffNow() {
+  if (cap.ttsOff) return;
+  cap.ttsOff = true;
+  Speech.quietForMic();
+  refreshCaps();
+  notice('読み上げはこのページでオフになりました。');
+}
+function bindTts(t) {
+  t.onState(({ state, reason }) => {
+    // these can arrive just after a reading ended, so they are read whatever is speaking now
+    if (state === 'idle' && reason === 'not_granted') ttsOffNow();
+    else if (state === 'idle' && reason === 'unavailable' && !cap.ttsGone) { cap.ttsGone = true; refreshCaps(); }
+    if (Speech.mode !== 'claude') return;
+    if (state === 'idle') {
+      if (reason === 'replaced') return;
+      Speech.state = 'idle'; Speech.mode = null; Speech.id = null; // problems are reported by the speak() call itself
+    } else {
+      Speech.state = state;
+    }
+    speechChanged();
+  });
+}
+function speechChanged() {
+  const on = Speech.state !== 'idle';
+  $('#speakingBar').hidden = !on;
+  if (on) $('#speakingText').textContent = '読み上げ中' + (LANG[Speech.lang] ? '（' + LANG[Speech.lang].ja + '）' : '');
+  for (const [id, v] of views) v.el.classList.toggle('is-speaking', on && Speech.id === id);
+  if (Big.dlg.open) Big.paint();
+  updateDockH();
+}
+
+/* ---------- small UI pieces ---------- */
+let noticeT = 0;
+function notice(msg, kind) {
+  const n = $('#notice');
+  n.textContent = msg;
+  n.className = 'notice' + (kind ? ' ' + kind : '');
+  n.hidden = false;
+  clearTimeout(noticeT);
+  noticeT = setTimeout(() => { n.hidden = true; updateDockH(); }, 7000);
+  updateDockH();
+}
+function stateLine(el, status, err, retry, workingText) {
+  el.textContent = '';
+  el.className = 'state';
+  if (status === 'working' || status === 'pending') {
+    el.append(h('span', { class: 'pulse', 'aria-hidden': 'true' }), workingText || '翻訳中…');
+    el.hidden = false;
+  } else if (status === 'error') {
+    el.classList.add('err');
+    el.append(ERR_TEXT[err] || ERR_TEXT.upstream_error);
+    // once translation is allowed again (Permissions panel), a refused line can be tried again
+    const allowedAgain = OFF_CODES.includes(err) && cap.sample && !cap.sampleOff;
+    if (retry && (!NO_RETRY.includes(err) || allowedAgain)) el.append(h('button', { type: 'button', class: 'retry', onclick: retry }, 'もう一度'));
+    el.hidden = false;
+  } else if (status === 'truncated') {
+    el.append('訳が途中で切れました。短く区切って話してください。');
+    el.hidden = false;
+  } else {
+    el.hidden = true;
+  }
+}
+function nearBottom() { const se = document.scrollingElement || document.documentElement; return se.scrollHeight - se.scrollTop - window.innerHeight < 160; }
+function toBottom() { const se = document.scrollingElement || document.documentElement; se.scrollTop = se.scrollHeight; }
+function keepBottom(fn) { const nb = nearBottom(); fn(); if (nb) toBottom(); }
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); notice('コピーしました。'); }
+  catch (e) {
+    const ta = $('#copyArea');
+    ta.value = text;
+    $('#copyDlg').showModal();
+    ta.focus(); ta.select();
+  }
+}
+function twoStep(btn, armedLabel, action) {
+  let t = 0, html = '';
+  // the button holds only our own static icon and label, so its markup can be put back as it was
+  const reset = () => { clearTimeout(t); btn.dataset.armed = ''; if (html) btn.innerHTML = html; };
+  btn.addEventListener('click', () => {
+    if (btn.dataset.armed === '1') { reset(); action(); return; }
+    html = btn.innerHTML;
+    btn.dataset.armed = '1';
+    btn.textContent = armedLabel;
+    t = setTimeout(reset, 4000);
+  });
+}
+function detectFrom(text, other) {
+  if (/[぀-ヿㇰ-ㇿｦ-ﾟ]/.test(text)) return 'ja';
+  if (/[一-鿿]/.test(text) && other !== 'zh') return 'ja';
+  return other;
+}
+
+/* ---------- dock ---------- */
+const dock = $('#dock');
+const micJa = $('#micJa'), micYou = $('#micYou'), micCap = $('#micCap');
+const input = $('#input');
+function updateDockH() { document.documentElement.style.setProperty('--dock-h', dock.offsetHeight + 'px'); }
+function micState(kind, lang, s) {
+  if (cap.dictation === undefined) return { disabled: true, l2: '準備中…' };
+  const mine = s && s.kind === kind && (kind === 'cap' || s.lang === lang);
+  if (mine) {
+    const st = Dict.st;
+    return { live: true, disabled: st === 'finishing', icon: 'stop', l1: st === 'starting' ? '準備中…' : st === 'finishing' ? '仕上げ中…' : '止める', l2: st === 'listening' ? '聞き取り中' : '' };
+  }
+  if (s) return { disabled: true, l2: s.kind === 'talk' && kind === 'cap' ? '会話で聞き取り中' : s.kind === 'cap' && kind === 'talk' ? '字幕で聞き取り中' : '' };
+  if (cap.dictUnavail.has(lang)) return { disabled: true, l2: '音声入力は使えません' };
+  if (cap.dictOff === 'not_granted') return { l2: 'マイクが許可されていません' }; // a press tries again once it is allowed
+  return {};
+}
+function setMic(btn, o, lang) {
+  let l1, l2, l1lang = 'ja';
+  if (btn === micJa) { l1 = '日本語で話す'; l2 = '押して話す'; }
+  else if (btn === micYou) { l1 = LANG[lang].native; l2 = LANG[lang].ja + 'で話す'; l1lang = LANG[lang].tag; }
+  else { l1 = '聞き取り開始'; l2 = LANG[lang].ja + 'の話を字幕に'; }
+  if (o.l1) { l1 = o.l1; l1lang = 'ja'; }
+  if (o.l2) l2 = o.l2;
+  btn.disabled = !!o.disabled;
+  btn.classList.toggle('live', !!o.live);
+  btn.textContent = '';
+  btn.insertAdjacentHTML('afterbegin', ICON[o.icon || 'mic']);
+  btn.append(h('span', null, h('span', { class: 'l1', lang: l1lang }, l1), h('span', { class: 'l2' }, l2)));
+  btn.setAttribute('aria-label', o.live ? '聞き取りを止める' : l1 + '　' + l2);
+}
+function renderDock() {
+  const s = Dict.session;
+  document.body.classList.toggle('listening', !!s && Dict.st === 'listening');
+  const usable = cap.dictation !== null && cap.dictOff !== 'unavailable';
+  // the row that is listening stays on screen in every tab, so it can always be stopped
+  $('#talkMics').hidden = !usable || !(view === 'talk' || (s && s.kind === 'talk'));
+  $('#capMics').hidden = !usable || !(view === 'caption' || (s && s.kind === 'cap'));
+  setMic(micJa, micState('talk', 'ja', s), 'ja');
+  setMic(micYou, micState('talk', S.partner, s), S.partner);
+  setMic(micCap, micState('cap', S.capSrc, s), S.capSrc);
+  const hint = $('#micHint');
+  hint.textContent = '';
+  let msg = '';
+  if (view !== 'phrases') {
+    if (cap.dictation === null) msg = GenbaWeb.inApp ? 'LINE などのアプリの中では音声入力が使えません。メニューから Safari や Chrome で開き直してください。文字で入力しても翻訳できます。' : 'このブラウザでは音声入力が使えません。iPhone は Safari、Android とパソコンは Chrome で開いてください。文字で入力しても翻訳できます。';
+    else if (cap.dictOff === 'not_granted') msg = GenbaWeb.inApp ? 'LINE などのアプリの中ではマイクが使えないことがあります。メニューから Safari や Chrome で開き直してください。' : GenbaWeb.isIOS ? 'マイクが許可されていません。アドレスバーの「ぁあ」→「Webサイトの設定」→「マイク」を「許可」にして、もう一度押してください。' : 'マイクが許可されていません。アドレスバーの左のアイコンからマイクを許可して、もう一度押してください。';
+    else if (cap.dictOff) msg = 'この画面では音声入力が使えません。文字で入力してください。';
+  }
+  if (msg) {
+    hint.append(msg);
+    if (cap.dictOff === 'not_granted' && perms) hint.append(' ', h('button', { type: 'button', class: 'retry', onclick: openPerms }, '許可を変える'));
+  }
+  hint.hidden = !msg;
+  $('#composer').hidden = view === 'phrases';
+  input.placeholder = view === 'caption' ? '文字で入力して字幕にする' : '文字で入力（どちらの言葉でも）';
+  paintCapLive();
+  updateDockH();
+}
+function refreshCaps() {
+  const b = $('#banner');
+  const off = cap.sample === null ? 'nosample' : cap.sampleOff;
+  b.textContent = off ? ERR_TEXT[off] + (off === 'nosample' ? '（いまは画面の確認だけできます）' : '') : '';
+  if (['no_key', 'bad_key', 'forbidden'].includes(off)) b.append(' ', h('button', { type: 'button', class: 'retry', onclick: () => openSettings(true) }, '設定を開く'));
+  b.hidden = !off;
+  renderDock();
+  repaintAll();
+  paintCapList();
+}
+// Opens the platform's Permissions panel (only from the viewer's press), then re-reads what is allowed.
+async function openPerms() {
+  if (!perms) return;
+  try { await perms.manage(); }
+  catch (e) { notice('このページのメニューの「権限」から変えてください。'); return; }
+  try {
+    const d = await perms.state('dictation');
+    if (cap.dictOff === 'not_granted' && (d === 'granted' || d === 'prompt')) cap.dictOff = null;
+    const sm = await perms.state('sample');
+    if (cap.sampleOff === 'not_granted' && (sm === 'granted' || sm === 'prompt')) cap.sampleOff = null;
+  } catch (e) { /* keep what we know */ }
+  refreshCaps();
+}
+
+/* ---------- language chips ---------- */
+function chipsFor(box, { selected, exclude, includeJa, onPick }) {
+  box.textContent = '';
+  let shown = uniq([...(includeJa ? ['ja'] : []), ...S.recents, ...selected]).filter(c => !exclude.includes(c));
+  for (const code of shown) {
+    box.append(h('button', { type: 'button', class: 'chip', 'aria-pressed': String(selected.includes(code)), onclick: () => onPick(code, false) }, LANG[code].ja));
+  }
+  const sel = h('select', { class: 'chip', 'aria-label': 'ほかの言葉を選ぶ' }, h('option', { value: '' }, 'その他…'));
+  for (const l of LANGS) if (!shown.includes(l.code) && !exclude.includes(l.code)) sel.append(h('option', { value: l.code }, l.ja + '（' + l.native + '）'));
+  sel.addEventListener('change', () => { const v = sel.value; sel.value = ''; if (v) onPick(v, true); });
+  if (sel.options.length > 1) box.append(sel);
+}
+function bumpRecent(code) { if (code !== 'ja' && !S.recents.includes(code)) S.recents = [code, ...S.recents].slice(0, 3); }
+function pickPartner(code, fromMore) {
+  const s = Dict.session;
+  if (s && s.kind === 'talk') { notice('聞き取り中は相手の言葉を変えられません。'); return; }
+  S.partner = code;
+  if (fromMore) bumpRecent(code);
+  saveSettings();
+  renderChips();
+  renderDock();
+  if (view === 'phrases') renderPhrases();
+}
+function toggleCapTarget(code, fromMore) {
+  const has = S.capTargets.includes(code);
+  if (has) {
+    if (S.capTargets.length === 1) { notice('字幕にする言葉を1つは選んでください。'); return; }
+    S.capTargets = S.capTargets.filter(c => c !== code);
+  } else {
+    if (S.capTargets.length >= 3) { notice('字幕は3つの言葉までです。どれかを外してから選んでください。'); return; }
+    S.capTargets = [...S.capTargets, code];
+    if (fromMore) bumpRecent(code);
+  }
+  saveSettings();
+  renderChips();
+}
+function renderChips() {
+  chipsFor($('#talkChips'), { selected: [S.partner], exclude: ['ja'], includeJa: false, onPick: pickPartner });
+  chipsFor($('#phraseChips'), { selected: [S.partner], exclude: ['ja'], includeJa: false, onPick: pickPartner });
+  chipsFor($('#capChips'), { selected: S.capTargets, exclude: [S.capSrc], includeJa: S.capSrc !== 'ja', onPick: toggleCapTarget });
+  const cs = $('#capSrc');
+  if (!cs.options.length) for (const l of [JA, ...LANGS]) cs.append(h('option', { value: l.code }, l.code === 'ja' ? '日本語' : l.ja + '（' + l.native + '）'));
+  cs.value = S.capSrc;
+}
+
+/* ---------- talk (conversation) ---------- */
+const logEl = $('#log');
+const views = new Map();
+const joinFor = (lang, parts) => parts.filter(Boolean).join(lang === 'ja' || lang === 'zh' ? '' : ' ');
+const srcOf = t => t.chunks.map(c => c.raw).join('').trim();
+const trOf = t => joinFor(t.to, t.chunks.map(c => c.tr));
+const backOf = t => joinFor('ja', t.chunks.map(c => c.back));
+
+function newTurn(from, to) { return { id: uid(), time: hhmm(), from, to, chunks: [], live: false, listen: 'idle', partial: '' }; }
+function renderLog() {
+  logEl.textContent = '';
+  views.clear();
+  for (const t of (turns.length ? turns : EXAMPLE_TURNS)) logEl.append(turnView(t).el);
+  $('#exampleNote').hidden = !!turns.length;
+}
+function addTurn(t) {
+  if (!turns.length) { logEl.textContent = ''; views.clear(); $('#exampleNote').hidden = true; }
+  turns.push(t);
+  if (turns.length > 300) { const gone = turns.shift(); const v = views.get(gone.id); if (v) { v.el.remove(); views.delete(gone.id); } }
+  keepBottom(() => logEl.append(turnView(t).el));
+}
+function dropTurn(t) {
+  const i = turns.indexOf(t);
+  if (i >= 0) turns.splice(i, 1);
+  const v = views.get(t.id);
+  if (v) { v.el.remove(); views.delete(t.id); }
+  if (!turns.length) renderLog();
+}
+function turnView(t) {
+  let v = views.get(t.id);
+  if (v) return v;
+  const el = h('li', { class: 'turn ' + (t.from === 'ja' ? 'from-ja' : 'from-you') + (t.example ? ' example' : '') });
+  const who = h('span', { class: 'who' }), to = h('span'), time = h('time');
+  el.append(h('div', { class: 't-head' }, who, h('span', { 'aria-hidden': 'true' }, '→'), to, t.example ? h('span', { class: 'badge' }, '例') : null, time));
+  const srcText = h('span'), partial = h('span', { class: 'partial' });
+  const src = h('p', { class: 'src' }, srcText, partial);
+  const tr = h('p', { class: 'tr' }), back = h('p', { class: 'back' }), state = h('p', { class: 'state' });
+  const bSpeak = h('button', { type: 'button', class: 'act', icon: 'speak', title: '訳を読み上げる', onclick: () => { if (Speech.active(t.id)) Speech.stop(); else speakTurn(t, true); } }, '読み上げ');
+  const bBig = h('button', { type: 'button', class: 'act', icon: 'big', title: '相手に見せるため大きく表示', onclick: () => openBigTurn(t) }, '大きく');
+  const bRedo = h('button', { type: 'button', class: 'act', icon: 'redo', title: '時間をかけて、より正確に訳し直す', onclick: () => redoTurn(t) }, '訳し直す');
+  const bCopy = h('button', { type: 'button', class: 'act', icon: 'copy', title: 'この会話をコピー', onclick: () => copyText(turnText(t)) }, 'コピー');
+  const acts = h('div', { class: 'acts' }, bSpeak, bBig, bRedo, bCopy);
+  el.append(src, tr, back, state, acts);
+  v = { el, who, to, time, src, srcText, partial, tr, back, state, acts, bSpeak, bRedo };
+  views.set(t.id, v);
+  paintTurn(t);
+  return v;
+}
+function paintTurn(t, keep) {
+  const v = views.get(t.id);
+  if (!v) return;
+  const run = () => {
+    v.who.textContent = LANG[t.from].ja;
+    v.to.textContent = LANG[t.to].ja;
+    v.time.textContent = t.time;
+    const s = srcOf(t);
+    v.srcText.textContent = s;
+    v.src.lang = LANG[t.from].tag;
+    v.partial.textContent = t.partial ? (s ? ' ' : '') + t.partial : '';
+    v.src.hidden = !s && !t.partial;
+    const r = trOf(t);
+    v.tr.textContent = r;
+    v.tr.lang = LANG[t.to].tag;
+    v.tr.hidden = !r;
+    const b = backOf(t);
+    v.back.textContent = '';
+    if (b && S.backCheck && t.from === 'ja') { v.back.append(h('b', null, '確認'), b); v.back.hidden = false; } else v.back.hidden = true;
+    if (t.live) {
+      v.state.className = 'state';
+      v.state.textContent = '';
+      const txt = t.listen === 'starting' ? 'マイクを準備しています…' : t.listen === 'finishing' ? '聞き取りを仕上げています…' : (s || t.partial ? '聞き取り中…' : '聞き取り中… 話してください');
+      v.state.append(h('span', { class: 'pulse live', 'aria-hidden': 'true' }), txt);
+      v.state.hidden = false;
+    } else if (t.redo && t.redo.status === 'working') {
+      stateLine(v.state, 'working', null, null, 'じっくり訳し直しています…（数十秒かかることがあります）');
+    } else {
+      const working = t.chunks.find(c => c.status === 'working' || c.status === 'pending');
+      const bad = t.chunks.find(c => c.status === 'error');
+      if (working) stateLine(v.state, 'working');
+      else if (t.redo && t.redo.status === 'error') stateLine(v.state, 'error', t.redo.err, () => redoTurn(t));
+      else if (bad) stateLine(v.state, 'error', bad.err, () => retryTurn(t));
+      else if (t.chunks.some(c => c.status === 'truncated')) stateLine(v.state, 'truncated');
+      else v.state.hidden = true;
+    }
+    v.acts.hidden = !!t.live || !r;
+    v.bSpeak.hidden = !Speech.can(t.to);
+    v.bRedo.hidden = !!t.example || !!(t.redo && t.redo.status === 'working') || t.chunks.some(c => c.status === 'working' || c.status === 'pending');
+    v.el.classList.toggle('is-speaking', Speech.active(t.id));
+  };
+  if (keep) keepBottom(run); else run();
+}
+function repaintAll() {
+  for (const t of (turns.length ? turns : EXAMPLE_TURNS)) paintTurn(t);
+  for (const c of (caps.length ? caps : EXAMPLE_CAPS)) paintCap(c);
+  if ($('#bigDlg').open) Big.paint();
+}
+function turnText(t) { return `[${t.time}] ${LANG[t.from].ja}：${srcOf(t)}\n→ ${LANG[t.to].ja}：${trOf(t)}`; }
+function talkContext(t) {
+  const out = [];
+  for (let i = turns.indexOf(t) - 1; i >= 0 && out.length < 3; i--) {
+    const x = turns[i], s = srcOf(x), r = trOf(x);
+    if (s && r) out.unshift(`${LANG[x.from].en}: ${clip(s, 160)} → ${LANG[x.to].en}: ${clip(r, 160)}`);
+  }
+  return out;
+}
+function addChunk(t, raw) {
+  const src = String(raw).trim();
+  if (!src) return;
+  const c = { raw: t.chunks.length ? String(raw) : String(raw).replace(/^\s+/, ''), src, tr: '', back: '', status: 'pending', err: null };
+  t.chunks.push(c);
+  paintTurn(t, true);
+  c.job = translateChunk(t, c);
+}
+async function translateChunk(t, c, fresh) {
+  c.status = 'working'; c.err = null;
+  paintTurn(t);
+  await getSample();
+  const blocked = sampleBlocked();
+  if (blocked) { c.status = 'error'; c.err = blocked; paintTurn(t); return; }
+  const back = S.backCheck && t.from === 'ja';
+  const prior = t.chunks.slice(0, t.chunks.indexOf(c)).map(x => x.src).join(' ');
+  const prompt = buildPrompt({ from: t.from, targets: [t.to], back, src: c.src, prior, context: talkContext(t) });
+  const opts = {
+    modelTier: 'quick',
+    onText: ({ text }) => { const p = parseTagged(text); c.tr = pick(p, t.to, true, false); c.back = back ? backOfReply(p, t.to) : ''; paintTurn(t, true); },
+  };
+  if (fresh) opts.cache = false; // a retry must really ask again, not replay the stored answer
+  try {
+    const res = await ask(prompt, opts);
+    const p = parseTagged(res.text);
+    c.tr = pick(p, t.to, true, true) || c.tr;
+    c.back = back ? backOfReply(p, t.to) : '';
+    if (c.tr) c.status = res.truncated ? 'truncated' : 'done';
+    else { c.status = 'error'; c.err = 'empty_completion'; }
+  } catch (e) {
+    const code = failCode(e);
+    c.status = 'error'; c.err = code;
+    if (code === 'refused') { c.tr = ''; c.back = ''; }
+    else if (e && e.text) { const p = parseTagged(e.text); c.tr = pick(p, t.to, true, true) || c.tr; }
+  }
+  paintTurn(t, true);
+  saveTurnsSoon();
+}
+async function finishTurn(t, speakAfter) {
+  await Promise.allSettled(t.chunks.map(c => c.job).filter(Boolean));
+  paintTurn(t);
+  saveTurnsSoon();
+  if (speakAfter && S.autoSpeak && !Dict.session && turns[turns.length - 1] === t && trOf(t) && t.chunks.every(c => c.status === 'done' || c.status === 'truncated')) speakTurn(t);
+}
+function retryTurn(t) {
+  for (const c of t.chunks) if (c.status === 'error') c.job = translateChunk(t, c, true);
+  finishTurn(t, false);
+}
+async function redoTurn(t) {
+  if (t.example || t.live || (t.redo && t.redo.status === 'working')) return;
+  t.redo = { status: 'working' };
+  paintTurn(t);
+  await getSample();
+  const blocked = sampleBlocked();
+  if (blocked) { t.redo = { status: 'error', err: blocked }; paintTurn(t); return; }
+  const src = srcOf(t), back = S.backCheck && t.from === 'ja', old = t.chunks;
+  const nc = { raw: src, src, tr: '', back: '', status: 'working', err: null };
+  const prompt = buildPrompt({ from: t.from, targets: [t.to], back, src, context: talkContext(t) });
+  try {
+    const res = await ask(prompt, {
+      modelTier: 'default', effort: 'low', cache: false,
+      onText: ({ text }) => { const p = parseTagged(text); const tr = pick(p, t.to, true, false); if (tr) { nc.tr = tr; nc.back = back ? backOfReply(p, t.to) : ''; t.chunks = [nc]; paintTurn(t); } },
+    });
+    const p = parseTagged(res.text);
+    nc.tr = pick(p, t.to, true, true) || nc.tr;
+    nc.back = back ? backOfReply(p, t.to) : '';
+    if (nc.tr) { nc.status = res.truncated ? 'truncated' : 'done'; t.chunks = [nc]; t.redo = null; }
+    else { t.chunks = old; t.redo = { status: 'error', err: 'empty_completion' }; }
+  } catch (e) {
+    const code = failCode(e);
+    t.chunks = old;
+    t.redo = code === 'cancelled' ? null : { status: 'error', err: code };
+  }
+  paintTurn(t);
+  saveTurnsSoon();
+}
+function speakTurn(t, manual) { const r = trOf(t); if (r) Speech.speak(r, t.to, t.id, manual); }
+function sendTyped(text) {
+  const from = detectFrom(text, S.partner);
+  const t = newTurn(from, from === 'ja' ? S.partner : 'ja');
+  addTurn(t);
+  addChunk(t, text);
+  finishTurn(t, true);
+}
+
+let silenceT = 0;
+function armSilence(sess) {
+  clearTimeout(silenceT);
+  if (!S.autoStop || Dict.session !== sess || sess.kind !== 'talk') return;
+  const spoke = sess.turn.chunks.length > 0 || !!sess.turn.partial;
+  silenceT = setTimeout(() => {
+    if (Dict.session !== sess) return;
+    if (sess.turn.partial) armSilence(sess); else Dict.stop();
+  }, spoke ? 4000 : 12000);
+}
+function talk(lang) {
+  const s = Dict.session;
+  if (s) { if (s.kind === 'talk' && s.lang === lang) Dict.stop(); return; }
+  if (!cap.dictation) return;
+  const from = lang, to = lang === 'ja' ? S.partner : 'ja';
+  const t = newTurn(from, to);
+  t.live = true; t.listen = 'starting';
+  const sess = {
+    kind: 'talk', lang, dict: dictCode(lang), turn: t,
+    onState(st) { t.listen = st; if (st === 'listening') { sess.listened = true; armSilence(sess); } paintTurn(t); },
+    onPartial(text) { t.partial = text.trim(); if (t.partial) armSilence(sess); paintTurn(t, true); },
+    onFinal(text) { t.partial = ''; addChunk(t, text); armSilence(sess); },
+    onEnd(reason) {
+      clearTimeout(silenceT);
+      t.live = false; t.listen = 'idle'; t.partial = '';
+      const empty = !t.chunks.length;
+      if (empty) dropTurn(t); else { paintTurn(t); finishTurn(t, true); }
+      endNotice(reason, sess, empty);
+    },
+  };
+  if (!Dict.start(sess)) return;
+  Speech.quietForMic();
+  addTurn(t);
+}
+
+/* ---------- captions (morning meeting) ---------- */
+const capsEl = $('#caps');
+const capViews = new Map();
+let capPartial = '';
+function capTargetsFor(from) {
+  let t = S.capTargets.filter(c => c !== from);
+  // typed in a worker's language while the talk is in another one: the Japanese side needs it too
+  if (from !== 'ja' && from !== S.capSrc && !t.includes('ja')) t = ['ja', ...t];
+  return t.length ? t.slice(0, 4) : [from === 'ja' ? S.partner : 'ja'];
+}
+function renderCaps() {
+  capsEl.textContent = '';
+  capViews.clear();
+  for (const c of (caps.length ? caps : EXAMPLE_CAPS)) capsEl.append(capView(c).el);
+  $('#capExampleNote').hidden = !!caps.length;
+}
+function capView(c) {
+  let v = capViews.get(c.id);
+  if (v) return v;
+  const el = h('li', { class: 'cap' + (c.example ? ' example' : '') });
+  const time = h('time'), src = h('span', { class: 'cap-src' });
+  const rows = h('div', { class: 'cap-rows' }), state = h('p', { class: 'state' });
+  el.append(h('div', { class: 'cap-head' }, time, c.example ? h('span', { class: 'badge' }, '例') : null, src), rows, state);
+  v = { el, time, src, rows, state, rowEls: {} };
+  capViews.set(c.id, v);
+  paintCap(c);
+  return v;
+}
+function paintCap(c) {
+  const v = capViews.get(c.id);
+  if (!v) return;
+  v.time.textContent = c.time;
+  v.src.textContent = c.src;
+  v.src.lang = LANG[c.from].tag;
+  for (const t of c.targets) {
+    let r = v.rowEls[t];
+    if (!r) {
+      const p = h('p', { class: 'cap-tr', lang: LANG[t].tag });
+      r = { p };
+      v.rows.append(h('div', { class: 'cap-row' }, h('span', { class: 'cap-lang' }, t === 'ja' ? '日本語' : LANG[t].native + ' · ' + LANG[t].ja), p));
+      v.rowEls[t] = r;
+    }
+    r.p.textContent = c.tr[t] || (c.status === 'working' ? '…' : '—');
+  }
+  stateLine(v.state, c.status, c.err, () => translateCaption(c, true));
+}
+function addCaption(raw, from) {
+  const src = String(raw).trim();
+  if (!src) return;
+  const c = { id: uid(), time: hhmm(), from, src, targets: capTargetsFor(from), tr: {}, status: 'working', err: null };
+  if (!caps.length) { capsEl.textContent = ''; capViews.clear(); $('#capExampleNote').hidden = true; }
+  caps.push(c);
+  if (caps.length > 400) { const gone = caps.shift(); const v = capViews.get(gone.id); if (v) { v.el.remove(); capViews.delete(gone.id); } }
+  keepBottom(() => capsEl.append(capView(c).el));
+  translateCaption(c);
+}
+function applyCap(c, p, final) {
+  for (const t of c.targets) { const v = pick(p, t, c.targets.length === 1, final); if (v) c.tr[t] = v; }
+}
+async function translateCaption(c, fresh) {
+  c.status = 'working'; c.err = null;
+  paintCap(c);
+  await getSample();
+  const blocked = sampleBlocked();
+  if (blocked) { c.status = 'error'; c.err = blocked; paintCap(c); saveCapsSoon(); return; }
+  if (!c.targets.length) { c.status = 'done'; paintCap(c); return; }
+  const i = caps.indexOf(c);
+  const prior = caps.slice(Math.max(0, i - 2), i).filter(x => x.from === c.from).map(x => x.src).join(' ');
+  const prompt = buildPrompt({ from: c.from, targets: c.targets, back: false, src: c.src, prior, priorLabel: 'Previous sentences of the same talk, already translated (context only, do not translate them again)' });
+  const opts = { modelTier: 'quick', onText: ({ text }) => { applyCap(c, parseTagged(text), false); keepBottom(() => paintCap(c)); } };
+  if (fresh) opts.cache = false; // a retry must really ask again, not replay the stored answer
+  try {
+    const res = await ask(prompt, opts);
+    applyCap(c, parseTagged(res.text), true);
+    const all = c.targets.every(t => c.tr[t]);
+    c.status = all ? (res.truncated ? 'truncated' : 'done') : 'error';
+    if (!all) c.err = c.targets.some(t => c.tr[t]) ? 'partial' : 'empty_completion';
+  } catch (e) {
+    const code = failCode(e);
+    c.status = 'error'; c.err = code;
+    if (code === 'refused') c.tr = {};
+    else if (e && e.text) applyCap(c, parseTagged(e.text), true);
+  }
+  keepBottom(() => paintCap(c));
+  saveCapsSoon();
+}
+function paintCapLive() {
+  const el = $('#capLive');
+  const s = Dict.session;
+  el.textContent = '';
+  if (s && s.kind === 'cap') {
+    const st = Dict.st;
+    keepBottom(() => {
+      el.append(h('span', { class: 'pulse live', 'aria-hidden': 'true' }), st === 'listening' ? (capPartial || '聞き取り中…') : st === 'starting' ? 'マイクを準備しています…' : '仕上げ中…');
+      el.hidden = false;
+    });
+  } else {
+    el.hidden = true;
+  }
+}
+let wakeLock = null;
+async function wake(on) {
+  try {
+    if (on) { if (!wakeLock && navigator.wakeLock) wakeLock = await navigator.wakeLock.request('screen'); }
+    else if (wakeLock) { const w = wakeLock; wakeLock = null; await w.release(); }
+  } catch (e) { wakeLock = null; }
+}
+function toggleCaption() {
+  const s = Dict.session;
+  if (s) { if (s.kind === 'cap') Dict.stop(); return; }
+  if (!cap.dictation) return;
+  const from = S.capSrc;
+  const sess = {
+    kind: 'cap', lang: from, dict: dictCode(from),
+    onState(st) { if (st === 'listening') { sess.listened = true; wake(true); } },
+    onPartial(text) { capPartial = text.trim(); paintCapLive(); },
+    onFinal(text) { capPartial = ''; addCaption(text, from); paintCapLive(); },
+    onEnd(reason) { capPartial = ''; wake(false); paintCapLive(); endNotice(reason, sess, false); },
+  };
+  if (!Dict.start(sess)) return;
+  Speech.quietForMic();
+}
+function stage(on) {
+  document.body.classList.toggle('stage', on);
+  $('#stageExit').hidden = !on;
+  if (on) {
+    const de = document.documentElement;
+    if (de.requestFullscreen) de.requestFullscreen().catch(() => {});
+    requestAnimationFrame(toBottom);
+  } else if (document.fullscreenElement && document.exitFullscreen) {
+    document.exitFullscreen().catch(() => {});
+  }
+  updateDockH();
+}
+function capLogText() {
+  return caps.map(c => [`[${c.time}] ${LANG[c.from].ja}：${c.src}`, ...c.targets.map(t => `　${LANG[t].ja}：${c.tr[t] || ''}`)].join('\n')).join('\n');
+}
+
+/* ---------- phrases ---------- */
+function renderPhrases() {
+  const box = $('#phraseList');
+  box.textContent = '';
+  const groups = [];
+  if (S.custom.length) groups.push({ cat: 'マイ定型文', key: 'mine', items: S.custom, custom: true });
+  groups.push(...PHRASES);
+  for (const g of groups) {
+    const grid = h('div', { class: 'pgrid' });
+    for (const ja of g.items) {
+      const hit = pcache[S.partner + '|' + ja];
+      const btn = h('button', { type: 'button', class: 'phrase', onclick: () => openPhrase(ja) },
+        h('span', { class: 'pj', lang: 'ja' }, ja),
+        hit && hit.tr ? h('span', { class: 'pt', lang: LANG[S.partner].tag }, hit.tr) : null);
+      if (g.custom) grid.append(h('div', { class: 'pwrap' }, btn, h('button', { type: 'button', class: 'pdel', icon: 'close', title: '消す', 'aria-label': '「' + ja + '」を消す', onclick: () => removeCustom(ja) })));
+      else grid.append(btn);
+    }
+    box.append(h('section', { class: 'pgroup ' + g.key }, h('h2', null, g.cat), grid));
+  }
+}
+function removeCustom(ja) { S.custom = S.custom.filter(x => x !== ja); saveSettings(); renderPhrases(); }
+function prunePcache() { const ks = Object.keys(pcache); if (ks.length > 400) for (const k of ks.slice(0, ks.length - 400)) delete pcache[k]; }
+const pfail = new Set(); // phrases whose stored answer could not be read: ask again instead of replaying it
+async function openPhrase(ja) {
+  Speech.unlock();
+  const lang = S.partner, key = lang + '|' + ja, hit = pcache[key];
+  const o = { id: 'phrase:' + key, from: 'ja', to: lang, src: ja, tr: hit ? hit.tr : '', back: hit ? hit.back : '', status: hit ? 'done' : 'working', err: null, retry: () => openPhrase(ja) };
+  Big.open(o);
+  if (hit) { if (S.autoSpeak) Speech.speak(hit.tr, lang, o.id); return; }
+  await getSample();
+  const blocked = sampleBlocked();
+  if (blocked) { Big.update(o, { status: 'error', err: blocked }); return; }
+  try {
+    const res = await ask(buildPrompt({ from: 'ja', targets: [lang], back: true, src: ja, phrase: true }), {
+      modelTier: 'quick', cache: pfail.has(key) ? { gcTime: 86400000, refresh: true } : { gcTime: 86400000 },
+      onText: ({ text }) => { const p = parseTagged(text); Big.update(o, { tr: pick(p, lang, true, false), back: backOfReply(p, lang) }); },
+    });
+    const p = parseTagged(res.text);
+    const tr = pick(p, lang, true, true), back = backOfReply(p, lang);
+    if (!tr) { pfail.add(key); Big.update(o, { status: 'error', err: 'empty_completion' }); return; }
+    pfail.delete(key);
+    pcache[key] = { tr, back };
+    prunePcache();
+    store.set('phrases', pcache);
+    Big.update(o, { tr, back, status: 'done' });
+    if (view === 'phrases') renderPhrases();
+    if (S.autoSpeak && Big.is(o)) Speech.speak(tr, lang, o.id);
+  } catch (e) {
+    const code = failCode(e);
+    Big.update(o, { status: 'error', err: code, tr: code === 'refused' ? '' : o.tr });
+  }
+}
+
+/* ---------- big view (show the screen to the other person) ---------- */
+const Big = {
+  dlg: $('#bigDlg'), o: null,
+  open(o) { this.o = o; this.dlg.classList.remove('flipped'); this.paint(); if (!this.dlg.open) this.dlg.showModal(); },
+  is(o) { return this.dlg.open && this.o === o; },
+  update(o, patch) { Object.assign(o, patch); if (this.o === o) this.paint(); },
+  paint() {
+    const o = this.o;
+    if (!o) return;
+    const L = LANG[o.to];
+    $('#bigLang').textContent = o.to === 'ja' ? '日本語' : L.native + '（' + L.ja + '）';
+    const tr = $('#bigTr');
+    tr.textContent = o.tr || (o.status === 'working' ? '…' : '');
+    tr.lang = L.tag;
+    const b = $('#bigBack');
+    b.textContent = '';
+    if (o.back && S.backCheck && o.from === 'ja') { b.append(h('b', null, '確認'), o.back); b.hidden = false; } else b.hidden = true;
+    const s = $('#bigSrc');
+    s.textContent = o.src;
+    s.lang = LANG[o.from].tag;
+    stateLine($('#bigState'), o.status, o.err, o.retry || null);
+    // while this text is being read, the button stops it (the dock's stop button is under the dialog)
+    const sp = $('#bigSpeak'), talking = Speech.active(o.id);
+    sp.hidden = !talking && (!o.tr || !Speech.can(o.to));
+    sp.textContent = '';
+    sp.insertAdjacentHTML('afterbegin', ICON[talking ? 'stop' : 'speak']);
+    sp.append(talking ? '止める' : '読み上げ');
+  },
+};
+function openBigTurn(t) {
+  Big.open({ id: t.id, from: t.from, to: t.to, src: srcOf(t), tr: trOf(t), back: backOf(t), status: 'done', err: null });
+}
+
+/* ---------- settings ---------- */
+const SIZES = [{ tr: '1.2rem', cap: '1.35rem' }, { tr: '1.45rem', cap: '1.7rem' }, { tr: '1.8rem', cap: '2.2rem' }];
+function applySize() {
+  const z = SIZES[S.size] || SIZES[1];
+  document.documentElement.style.setProperty('--tr-size', z.tr);
+  document.documentElement.style.setProperty('--cap-size', z.cap);
+  for (const b of document.querySelectorAll('#setSize button')) b.setAttribute('aria-pressed', String(+b.dataset.size === S.size));
+}
+function anyBrowserVoice() { try { return 'speechSynthesis' in window && window.speechSynthesis.getVoices().length > 0; } catch (e) { return false; } }
+function paintCapList() {
+  const ul = $('#capList');
+  if (!ul) return;
+  ul.textContent = '';
+  const row = (name, ok, text) => ul.append(h('li', null, h('span', { class: ok ? 'ok' : 'ng', 'aria-hidden': 'true' }, ok ? '○' : '×'), h('span', null, name + '：' + text)));
+  row('翻訳（Claude）', !!cap.sample && !cap.sampleOff,
+    cap.sample === undefined ? '確認中' : !cap.sample ? '使えません' : cap.sampleOff ? ERR_TEXT[cap.sampleOff] : '使えます（' + GenbaWeb.modelName() + '）');
+  row('音声入力ボタン', !!cap.dictation && !cap.dictOff,
+    cap.dictation === undefined ? '確認中' : !cap.dictation ? 'このブラウザでは使えません（iPhone は Safari、ほかは Chrome で開く）' : cap.dictOff === 'not_granted' ? 'マイクが許可されていません' : cap.dictOff ? '使えません' : '使えます（最初にマイクの許可を聞かれます）' + (cap.dictUnavail.size ? '。使えない言葉：' + [...cap.dictUnavail].map(c => LANG[c].ja).join('、') : ''));
+  const claudeVoice = Speech.claudeOk();
+  const voice = cap.ttsOff ? 'オフ（このページの「権限」で変えられます）' : claudeVoice ? 'Claude の声' : anyBrowserVoice() ? '端末の声（言葉によっては出ません）' : 'この画面では使えません';
+  row('読み上げ', !cap.ttsOff && (claudeVoice || anyBrowserVoice()), voice);
+}
+function openSettings(focusKey) {
+  $('#setAutoSpeak').checked = S.autoSpeak;
+  $('#setSlow').checked = S.slow;
+  $('#setBack').checked = S.backCheck;
+  $('#setAutoStop').checked = S.autoStop;
+  applySize();
+  paintCapList();
+  apiState('');
+  paintApi();
+  $('#setDlg').showModal();
+  if (focusKey === true) setTimeout(() => { const k = $('#apiKey'); k.scrollIntoView({ block: 'center' }); k.focus(); }, 60);
+}
+
+/* ---------- web build: Claude API key, model and this month's use ---------- */
+const WEB = window.GenbaWeb;
+const yen = v => (v < 10 ? v.toFixed(1) : Math.round(v).toLocaleString('ja-JP'));
+function apiState(msg, kind) {
+  const el = $('#apiState');
+  el.textContent = msg || '';
+  el.className = 'api-state' + (kind ? ' ' + kind : '');
+  el.hidden = !msg;
+}
+function paintApi() {
+  const has = WEB.hasKey();
+  $('#apiKey').placeholder = has ? '保存済み（' + WEB.keyHint() + '）' : 'sk-ant- で始まるキーを貼り付け';
+  $('#apiCheck').hidden = !has;
+  $('#apiDel').hidden = !has;
+  const m = WEB.modelChoice();
+  for (const b of document.querySelectorAll('#setModel button')) b.setAttribute('aria-pressed', String(b.dataset.model === m));
+  $('#modelNote').textContent = m === 'opus' ? 'Opus 5.5：ていねいに訳す。1回あたり約0.5〜1円' : 'Haiku 5.5：速くて安い。1回あたり0.1円未満';
+  const u = WEB.usage();
+  $('#apiUsage').textContent = 'この端末の今月の翻訳：' + u.calls + '回・約' + yen(u.yen) + '円（1ドル＝' + WEB.YEN_PER_USD + '円で計算した目安。請求額は Console で確かめてください）';
+}
+function keyFixed() { if (['no_key', 'bad_key', 'forbidden'].includes(cap.sampleOff)) cap.sampleOff = null; refreshCaps(); }
+let checking = 0;   // a newer check, a new key or a deleted key makes an older answer stale
+async function checkKey() {
+  const n = ++checking, key = WEB.key();
+  apiState('確かめています…');
+  const r = await WEB.check();
+  if (n !== checking || WEB.key() !== key) return;
+  if (r.ok) { apiState('このキーで翻訳できます（' + WEB.modelName() + '）。', 'ok'); keyFixed(); }
+  else {
+    apiState(ERR_TEXT[r.code] || ERR_TEXT.upstream_error, 'err');
+    if (OFF_CODES.includes(r.code)) { cap.sampleOff = r.code; refreshCaps(); }
+  }
+  paintApi();
+}
+$('#apiForm').addEventListener('submit', e => {
+  e.preventDefault();
+  const k = $('#apiKey');
+  if (!k.value.trim()) { apiState(WEB.hasKey() ? '入れ直すときは、新しいキーを貼り付けてから「保存」を押してください。' : 'APIキーを貼り付けてください。', 'err'); return; }
+  if (!WEB.setKey(k.value)) { apiState('この端末に保存できませんでした。プライベートブラウズになっていないか確かめてください。', 'err'); return; }
+  k.value = '';
+  k.blur();
+  keyFixed();
+  paintApi();
+  checkKey();
+});
+$('#apiCheck').addEventListener('click', checkKey);
+twoStep($('#apiDel'), 'もう一度押すと消えます', () => { checking++; WEB.clearKey(); cap.sampleOff = 'no_key'; refreshCaps(); paintApi(); apiState('キーを消しました。'); });
+$('#setModel').addEventListener('click', e => {
+  const b = e.target.closest('button[data-model]');
+  if (!b) return;
+  WEB.setModel(b.dataset.model);
+  paintApi();
+  paintCapList();
+  if (WEB.hasKey()) checkKey();
+});
+
+/* ---------- views (#talk / #caption / #phrases) ---------- */
+const VIEWS = ['talk', 'caption', 'phrases'];
+let view = 'talk';
+function setView(v, first) {
+  if (!VIEWS.includes(v)) v = 'talk';
+  const changed = first || v !== view;
+  if (view === 'caption' && v !== 'caption') stage(false);
+  view = v;
+  for (const x of VIEWS) {
+    $('#view-' + x).hidden = x !== v;
+    const tab = $('#tab-' + x);
+    tab.setAttribute('aria-selected', String(x === v));
+    tab.tabIndex = x === v ? 0 : -1;
+  }
+  if (v === 'phrases') renderPhrases();
+  renderDock();
+  // a log with real entries opens at its newest line; examples and phrases open at the top
+  if (changed) requestAnimationFrame(() => { if ((v === 'talk' && turns.length) || (v === 'caption' && caps.length)) toBottom(); else window.scrollTo(0, 0); });
+}
+function go(v) {
+  setView(v);
+  if (location.hash.slice(1) !== v) { try { location.hash = v; } catch (e) { /* hash not writable here */ } }
+}
+
+/* ---------- wiring ---------- */
+$('#openSettings').insertAdjacentHTML('afterbegin', ICON.tune);
+$('#send').insertAdjacentHTML('afterbegin', ICON.send);
+$('#setClose').insertAdjacentHTML('afterbegin', ICON.close);
+$('#copyClose').insertAdjacentHTML('afterbegin', ICON.close);
+$('#stopSpeak').insertAdjacentHTML('afterbegin', ICON.stop);
+$('#bigFlip').insertAdjacentHTML('afterbegin', ICON.flip);
+$('#bigClose').insertAdjacentHTML('afterbegin', ICON.close);
+$('#capStage').insertAdjacentHTML('afterbegin', ICON.screen);
+$('#capCopy').insertAdjacentHTML('afterbegin', ICON.copy);
+$('#capClear').insertAdjacentHTML('afterbegin', ICON.trash);
+$('#stageExit').insertAdjacentHTML('afterbegin', ICON.close);
+
+for (const b of document.querySelectorAll('.tab')) b.addEventListener('click', () => go(b.dataset.view));
+$('.tabs').addEventListener('keydown', e => {
+  if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+  const n = VIEWS[(VIEWS.indexOf(view) + (e.key === 'ArrowRight' ? 1 : VIEWS.length - 1)) % VIEWS.length];
+  go(n);
+  $('#tab-' + n).focus();
+  e.preventDefault();
+});
+window.addEventListener('hashchange', () => setView(location.hash.slice(1)));
+
+micJa.addEventListener('click', () => talk('ja'));
+micYou.addEventListener('click', () => talk(S.partner));
+micCap.addEventListener('click', toggleCaption);
+$('#stopSpeak').addEventListener('click', () => Speech.stop());
+// iPhone: the device voice reads a translation on its own only after the page has spoken once inside a tap
+document.addEventListener('click', () => Speech.unlock(), true);
+
+function submitInput() {
+  Speech.unlock();
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  autoGrow();
+  if (view === 'caption') {
+    const other = S.capSrc !== 'ja' ? S.capSrc : (S.capTargets.find(c => c !== 'ja') || S.partner);
+    addCaption(text, detectFrom(text, other));
+  } else {
+    sendTyped(text);
+  }
+}
+function autoGrow() { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight + 2, 160) + 'px'; updateDockH(); }
+$('#composer').addEventListener('submit', e => { e.preventDefault(); submitInput(); });
+input.addEventListener('input', autoGrow);
+input.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); submitInput(); }
+});
+
+$('#capSrc').addEventListener('change', e => {
+  const s = Dict.session;
+  if (s && s.kind === 'cap') { e.target.value = S.capSrc; notice('聞き取り中は話す言葉を変えられません。'); return; }
+  S.capSrc = e.target.value;
+  S.capTargets = S.capTargets.filter(c => c !== S.capSrc);
+  if (S.capSrc !== 'ja' && !S.capTargets.includes('ja')) {
+    const dropped = S.capTargets.length >= 3 ? S.capTargets[S.capTargets.length - 1] : null;
+    S.capTargets = ['ja', ...S.capTargets].slice(0, 3);
+    notice(dropped ? '字幕に日本語を入れ、' + LANG[dropped].ja + 'を外しました（字幕は3つの言葉まで）。' : '字幕に日本語を入れました。');
+  }
+  if (!S.capTargets.length) S.capTargets = [S.capSrc === 'ja' ? S.partner : 'ja'];
+  saveSettings();
+  renderChips();
+  renderDock();
+});
+$('#capStage').addEventListener('click', () => stage(true));
+$('#stageExit').addEventListener('click', () => stage(false));
+$('#capCopy').addEventListener('click', () => { if (!caps.length) { notice('まだ字幕がありません。'); return; } copyText(capLogText()); });
+twoStep($('#capClear'), 'もう一度押すと消えます', () => { caps = []; saveCapsSoon(); renderCaps(); notice('字幕を消しました。'); });
+
+$('#addPhrase').addEventListener('submit', e => {
+  e.preventDefault();
+  const v = $('#newPhrase').value.trim();
+  if (!v) return;
+  S.custom = uniq([v, ...S.custom]).slice(0, 60);
+  saveSettings();
+  $('#newPhrase').value = '';
+  renderPhrases();
+  notice('「' + clip(v, 20) + '」を追加しました。');
+});
+
+$('#openSettings').addEventListener('click', openSettings);
+$('#setClose').addEventListener('click', () => $('#setDlg').close());
+$('#copyClose').addEventListener('click', () => $('#copyDlg').close());
+$('#bigClose').addEventListener('click', () => Big.dlg.close());
+$('#bigFlip').addEventListener('click', () => Big.dlg.classList.toggle('flipped'));
+$('#bigSpeak').addEventListener('click', () => {
+  const o = Big.o;
+  if (!o) return;
+  if (Speech.active(o.id)) Speech.stop(); else if (o.tr) Speech.speak(o.tr, o.to, o.id, true);
+});
+for (const d of document.querySelectorAll('dialog')) d.addEventListener('click', e => { if (e.target === d) d.close(); });
+
+$('#setAutoSpeak').addEventListener('change', e => { S.autoSpeak = e.target.checked; saveSettings(); });
+$('#setSlow').addEventListener('change', e => { S.slow = e.target.checked; saveSettings(); });
+$('#setBack').addEventListener('change', e => { S.backCheck = e.target.checked; saveSettings(); repaintAll(); });
+$('#setAutoStop').addEventListener('change', e => { S.autoStop = e.target.checked; saveSettings(); });
+$('#setSize').addEventListener('click', e => { const b = e.target.closest('button[data-size]'); if (!b) return; S.size = +b.dataset.size; saveSettings(); applySize(); });
+$('#logCopy').addEventListener('click', () => { if (!turns.length) { notice('まだ会話がありません。'); return; } copyText(turns.map(turnText).join('\n')); });
+twoStep($('#logClear'), 'もう一度押すと消えます', () => {
+  if (turns.some(t => t.live)) { notice('聞き取り中は消せません。'); return; }
+  turns = []; saveTurnsSoon(); renderLog(); notice('会話の記録を消しました。');
+});
+
+if ('ResizeObserver' in window) new ResizeObserver(updateDockH).observe(dock);
+window.addEventListener('resize', updateDockH);
+try {
+  if ('speechSynthesis' in window) {
+    window.speechSynthesis.getVoices();
+    window.speechSynthesis.addEventListener('voiceschanged', () => { repaintAll(); paintCapList(); });
+  }
+} catch (e) { /* no device voices */ }
+
+/* ---------- start ---------- */
+// Fonts load without blocking the first paint: on a slow site connection the app shows at once in system fonts.
+for (const href of [
+  'https://fonts.googleapis.com/css2?family=BIZ+UDPGothic:wght@400;700&family=Noto+Sans:wght@400;700&display=swap',
+  'https://fonts.googleapis.com/css2?family=Dela+Gothic+One&text=%E7%8F%BE%E5%A0%B4%E9%80%9A%E8%A8%B3&display=swap',
+]) { const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = href; (document.head || document.documentElement).appendChild(l); }
+try { if ('scrollRestoration' in history) history.scrollRestoration = 'manual'; } catch (e) { /* not allowed here */ }
+applySize();
+renderChips();
+renderLog();
+renderCaps();
+setView(location.hash.slice(1), true);
+paintCapList();
+
+samplePromise = use('sample').then(v => { cap.sample = v || null; if (cap.sample && !GenbaWeb.hasKey()) cap.sampleOff = 'no_key'; refreshCaps(); });
+use('permissions').then(v => { perms = v || null; refreshCaps(); });
+use('dictation').then(v => { cap.dictation = v || null; if (v) { try { Dict.bind(v); } catch (e) { cap.dictation = null; } } refreshCaps(); });
+use('tts').then(async v => {
+  cap.tts = v || null;
+  if (v) {
+    try { bindTts(v); } catch (e) { cap.tts = null; }
+    try { const ls = typeof v.languages === 'function' ? await v.languages() : null; cap.ttsLangs = Array.isArray(ls) ? ls.map(x => String(x).toLowerCase()) : null; } catch (e) { cap.ttsLangs = null; }
+  }
+  refreshCaps();
+});
+})();
+</script>
+</body>
+</html>
